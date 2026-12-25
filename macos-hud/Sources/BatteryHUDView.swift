@@ -93,8 +93,8 @@ struct BatteryHUDView: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(CraftIconButtonStyle(active: vm.isPinned))
-            .accessibilityLabel(vm.isPinned ? "Unpin window" : "Pin window open")
-            .help(vm.isPinned ? "Unpin window (⌘P)" : "Keep window open when clicking away (⌘P)")
+            .accessibilityLabel(vm.isPinned ? "Unpin from top" : "Float window on top")
+            .help(vm.isPinned ? "Disable always-on-top (⌘P)" : "Keep window floating on top (⌘P)")
 
             Button {
                 onClose()

@@ -61,6 +61,8 @@ struct Daemon {
     sleep_assertion: SleepAssertion,
     last_schedule_minute_key: Option<u64>,
     auto_low_power_engaged: bool,
+    cached_low_power: Option<bool>,
+    cached_low_power_unix: u64,
 }
 
 impl Daemon {
@@ -197,11 +199,17 @@ impl Daemon {
                     changed = true;
                 }
                 ScheduleAction::LowPowerOn => {
-                    let _ = set_low_power_mode(true, self.dry_run);
+                    if set_low_power_mode(true, self.dry_run).is_ok() {
+                        self.cached_low_power = Some(true);
+                        self.cached_low_power_unix = unix_now;
+                    }
                     self.auto_low_power_engaged = false;
                 }
                 ScheduleAction::LowPowerOff => {
-                    let _ = set_low_power_mode(false, self.dry_run);
+                    if set_low_power_mode(false, self.dry_run).is_ok() {
+                        self.cached_low_power = Some(false);
+                        self.cached_low_power_unix = unix_now;
+                    }
                     self.auto_low_power_engaged = false;
                 }
             }
@@ -239,10 +247,14 @@ impl Daemon {
             if want_lpm && !self.auto_low_power_engaged {
                 if set_low_power_mode(true, self.dry_run).is_ok() {
                     self.auto_low_power_engaged = true;
+                    self.cached_low_power = Some(true);
+                    self.cached_low_power_unix = unix_now;
                 }
             } else if !want_lpm && self.auto_low_power_engaged {
                 if set_low_power_mode(false, self.dry_run).is_ok() {
                     self.auto_low_power_engaged = false;
+                    self.cached_low_power = Some(false);
+                    self.cached_low_power_unix = unix_now;
                 }
             }
         }
@@ -257,12 +269,22 @@ impl Daemon {
         }
     }
 
-    fn build_status(&self) -> Result<StatusReport, String> {
+    fn read_low_power_cached(&mut self, force: bool) -> Option<bool> {
+        let now = now_unix();
+        if force || self.cached_low_power.is_none() || now.saturating_sub(self.cached_low_power_unix) >= 15 {
+            self.cached_low_power = read_low_power_mode();
+            self.cached_low_power_unix = now;
+        }
+        self.cached_low_power
+    }
+
+    fn build_status(&mut self) -> Result<StatusReport, String> {
         let (battery, smc, _) = self.read_eval_input()?;
+        let low_power_mode = self.read_low_power_cached(false);
         Ok(StatusReport {
             daemon_running: true,
             dry_run: self.dry_run,
-            low_power_mode: read_low_power_mode(),
+            low_power_mode,
             sleep_prevented: self.sleep_assertion.is_active(),
             battery,
             smc,
@@ -465,6 +487,8 @@ impl Daemon {
                 Some("on") | Some("true") => match set_low_power_mode(true, self.dry_run) {
                     Ok(()) => {
                         self.auto_low_power_engaged = false;
+                        self.cached_low_power = Some(true);
+                        self.cached_low_power_unix = now_unix();
                         "OK Low Power Mode enabled\n".into()
                     }
                     Err(e) => format!("ERR {}\n", e),
@@ -472,6 +496,8 @@ impl Daemon {
                 Some("off") | Some("false") => match set_low_power_mode(false, self.dry_run) {
                     Ok(()) => {
                         self.auto_low_power_engaged = false;
+                        self.cached_low_power = Some(false);
+                        self.cached_low_power_unix = now_unix();
                         "OK Low Power Mode disabled\n".into()
                     }
                     Err(e) => format!("ERR {}\n", e),
@@ -843,6 +869,8 @@ fn main() {
         sleep_assertion: SleepAssertion::default(),
         last_schedule_minute_key: None,
         auto_low_power_engaged: false,
+        cached_low_power: None,
+        cached_low_power_unix: 0,
     };
 
     let initial_timer = daemon.reconcile(true);

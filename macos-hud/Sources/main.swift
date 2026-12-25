@@ -16,12 +16,10 @@ final class FloatingHudWindow: NSWindow {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: FloatingHudWindow?
     private let vm: BatteryViewModel
-    private let autoQuitOnResign: Bool
     private var keyMonitor: Any?
 
-    init(socketPath: String, autoQuitOnResign: Bool) {
+    init(socketPath: String) {
         self.vm = BatteryViewModel(socketPath: socketPath)
-        self.autoQuitOnResign = autoQuitOnResign
         super.init()
     }
 
@@ -47,8 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.backgroundColor = .clear
         win.hasShadow = true
         win.isMovableByWindowBackground = true
-        win.level = .floating
-        win.collectionBehavior = [.moveToActiveSpace, .transient]
+        win.level = .normal
+        win.collectionBehavior = [.moveToActiveSpace]
         win.delegate = self
         win.onEscape = { [weak self] in self?.terminateCleanly() }
 
@@ -96,15 +94,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func applicationDidResignActive(_ notification: Notification) {
-        guard autoQuitOnResign, !vm.isPinned else { return }
-        // Don't quit while a confirmation sheet is attached to the window.
-        if window?.attachedSheet != nil {
-            return
-        }
-        terminateCleanly()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -178,26 +167,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 enum BatteryHudMain {
     static func main() {
         var socketPath = "/var/run/battd.sock"
-        var autoQuit = true
         let cliArgs = CommandLine.arguments
         var idx = 1
         while idx < cliArgs.count {
-            switch cliArgs[idx] {
-            case "--socket":
-                if idx + 1 < cliArgs.count {
-                    socketPath = cliArgs[idx + 1]
-                    idx += 1
-                }
-            case "--no-auto-quit":
-                autoQuit = false
-            default:
-                break
+            if cliArgs[idx] == "--socket", idx + 1 < cliArgs.count {
+                socketPath = cliArgs[idx + 1]
+                idx += 1
             }
             idx += 1
         }
 
         let app = NSApplication.shared
-        let delegate = AppDelegate(socketPath: socketPath, autoQuitOnResign: autoQuit)
+        let delegate = AppDelegate(socketPath: socketPath)
         app.delegate = delegate
         app.run()
     }
