@@ -20,6 +20,7 @@ swiftc \
   -framework Foundation \
   "$HUD_DIR/Sources/AppleCraftTheme.swift" \
   "$HUD_DIR/Sources/BattClient.swift" \
+  "$HUD_DIR/Sources/UpdateManager.swift" \
   "$HUD_DIR/Sources/MenuBarController.swift" \
   "$HUD_DIR/Sources/BatteryHUDView.swift" \
   "$HUD_DIR/Sources/main.swift" \

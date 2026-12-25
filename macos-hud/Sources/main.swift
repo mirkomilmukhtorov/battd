@@ -16,6 +16,7 @@ final class FloatingHudWindow: NSWindow {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: FloatingHudWindow?
     private let vm: BatteryViewModel
+    private let updater = UpdateManager()
     private let menuBar = MenuBarController()
     private var keyMonitor: Any?
 
@@ -30,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let rootView = BatteryHUDView(
             vm: vm,
+            updater: updater,
             onClose: { [weak self] in self?.handleCloseWindow() },
             onTogglePinOnTop: { [weak self] in self?.togglePinOnTop() },
             onSetPinToMenuBar: { [weak self] enabled in self?.setPinToMenuBar(enabled) }
@@ -63,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let next = !(self?.vm.status?.lowPowerMode ?? false)
             self?.vm.runCommand(next ? "lowpower on" : "lowpower off")
         }
+        menuBar.onCheckForUpdates = { [weak self] in
+            self?.showWindow()
+            self?.updater.checkForUpdates(userInitiated: true)
+        }
         menuBar.onUnpinFromMenuBar = { [weak self] in self?.setPinToMenuBar(false) }
         menuBar.onQuit = { [weak self] in self?.terminateCleanly() }
         vm.onStatusUpdated = { [weak self] status in
@@ -75,8 +81,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         vm.isWindowVisible = true
         vm.startPolling()
+        updater.checkIfStale()
 
-        // Shortcuts while HUD is focused: Esc, ⌘W, ⌘Q, ⌘T, ⌘P, ⌘M, ⌘R
+        // Shortcuts while HUD is focused: Esc, ⌘W, ⌘Q, ⌘T, ⌘P, ⌘M, ⌘R, ⌘U
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 { // Escape
@@ -102,6 +109,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return nil
                 case "r":
                     self.vm.refreshNow()
+                    return nil
+                case "u":
+                    self.updater.checkForUpdates(userInitiated: true)
                     return nil
                 default:
                     break
@@ -242,6 +252,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             action: #selector(menuRefresh),
             keyEquivalent: "r"
         )
+        appMenu.addItem(
+            withTitle: "Check for Updates…",
+            action: #selector(menuCheckUpdates),
+            keyEquivalent: "u"
+        )
         appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit Battery",
@@ -256,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuPinBar() { setPinToMenuBar(!vm.pinToMenuBar) }
     @objc private func menuPinTop() { togglePinOnTop() }
     @objc private func menuRefresh() { vm.refreshNow() }
+    @objc private func menuCheckUpdates() { updater.checkForUpdates(userInitiated: true) }
 }
 
 @main

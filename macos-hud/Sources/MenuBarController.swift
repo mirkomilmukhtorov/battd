@@ -14,6 +14,7 @@ final class MenuBarController: NSObject {
     var onToggleWindow: (() -> Void)?
     var onToggleTopUp: (() -> Void)?
     var onToggleLowPower: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
     var onUnpinFromMenuBar: (() -> Void)?
     var onQuit: (() -> Void)?
 
@@ -247,6 +248,10 @@ final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(menuCheckUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let unpinItem = NSMenuItem(title: "Unpin from Menu Bar", action: #selector(menuUnpin), keyEquivalent: "")
         unpinItem.target = self
         menu.addItem(unpinItem)
@@ -261,6 +266,7 @@ final class MenuBarController: NSObject {
     @objc private func menuToggleWindow() { onToggleWindow?() }
     @objc private func menuToggleTopUp() { onToggleTopUp?() }
     @objc private func menuToggleLowPower() { onToggleLowPower?() }
+    @objc private func menuCheckUpdates() { onCheckForUpdates?() }
     @objc private func menuUnpin() { onUnpinFromMenuBar?() }
     @objc private func menuQuit() { onQuit?() }
 }

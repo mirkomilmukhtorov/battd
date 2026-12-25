@@ -32,7 +32,7 @@ Ultra-low-RAM Apple Silicon battery charge limiter, power telemetry, scheduler, 
   - Direct `IOKit` FFI to `AppleSMC`, `AppleSmartBattery`, `IOPMrootDomain` (`AppleClamshellState`), and `IOPMAssertionCreateWithName` (`PreventUserIdleSystemSleep` during calibration/discharge).
   - Zero external Rust crates — fast clean builds, tiny memory footprint, failsafe SMC reset on exit/sleep.
 - **On-demand CLI (`batt`) & native SwiftUI HUD (`Battery.app`, 0 MB idle):**
-  - Open **Battery** via Spotlight (`⌘Space` → `Battery`) to inspect live 1-second System / Adapter / Battery watts, health %, ETA, schedules, and top energy apps — press `Esc` or click away and it exits completely back to **0 MB**.
+  - Open **Battery** via Spotlight (`⌘Space` → `Battery`) or pin its animated icon to the menu bar (`⌘M`) to inspect live 1-second System / Adapter / Battery watts, health %, ETA, calibration progress, schedules, and top energy apps — press `Esc` or `⌘Q` when unpinned to exit back to **0 MB**.
 
 ## Requirements & Compatibility
 
@@ -78,10 +78,13 @@ This installs `/usr/local/bin/battd`, `/usr/local/bin/batt`, `/usr/local/bin/bat
 
 ### On-demand `Battery.app` HUD (`0 MB` idle)
 Open via Spotlight (`⌘Space` → `Battery`) or `/Applications/Battery.app`:
-- `⌘T` — Toggle between normal limit (80%) and Top Up (100%)
-- `⌘P` — Pin window open while watching live watts
+- Custom charge limit (`20–100%`) via presets, live-preview slider, `-`/`+` steppers, or direct `%` input
+- `⌘T` — Toggle between normal limit and Top Up (100%)
+- `⌘M` — Pin animated battery icon to the menu bar (clicking toggles the HUD)
+- `⌘P` — Pin window above other apps while watching live watts
+- `⌘U` — Check GitHub Releases for updates (downloads & swaps `Battery.app` in place)
 - `⌘R` — Refresh immediately
-- `Esc` / `⌘W` / click away — Quit cleanly back to **0 MB**
+- `Esc` / `⌘W` — Hide (if pinned to menu bar) or quit cleanly back to **0 MB**
 
 ### CLI (`0 MB` idle)
 

@@ -8,6 +8,7 @@ private enum HudSection: Equatable {
 
 struct BatteryHUDView: View {
     @ObservedObject var vm: BatteryViewModel
+    @ObservedObject var updater: UpdateManager
     let onClose: () -> Void
     let onTogglePinOnTop: () -> Void
     let onSetPinToMenuBar: (Bool) -> Void
@@ -16,7 +17,9 @@ struct BatteryHUDView: View {
     @State private var draftLimit: Double = 80
     @State private var customLimitText: String = "80"
     @State private var isDraggingLimit: Bool = false
+    @State private var sliderDetentBucket: Int = 16
     @State private var showCalibrationConfirm = false
+    @State private var appeared = false
     @Namespace private var presetNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -33,6 +36,18 @@ struct BatteryHUDView: View {
 
                 VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
                     headerRow
+
+                    if updater.phase.isVisible {
+                        UpdateBannerView(
+                            phase: updater.phase,
+                            onApply: { updater.installAvailableUpdate() },
+                            onRelaunch: { updater.relaunchApp() },
+                            onDismiss: { updater.dismiss() }
+                        )
+                        .transition(
+                            .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
+                        )
+                    }
 
                     if let s = vm.status {
                         heroChargeBand(s)
@@ -94,6 +109,13 @@ struct BatteryHUDView: View {
             RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous)
                 .strokeBorder(BatteryPalette.hairline, lineWidth: 1)
         }
+        // Anchored pop-in from top edge when opening from menu bar / Spotlight
+        .scaleEffect(appeared || reduceMotion ? 1.0 : 0.96, anchor: .top)
+        .opacity(appeared || reduceMotion ? 1.0 : 0.0)
+        .animation(
+            AppleMotion.resolve(.timingCurve(0.33, 1, 0.68, 1, duration: 0.18), reduceMotion: reduceMotion),
+            value: appeared
+        )
         .animation(
             AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
             value: vm.toastMessage
@@ -102,17 +124,36 @@ struct BatteryHUDView: View {
             AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
             value: showCalibrationConfirm
         )
+        .animation(
+            AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
+            value: updater.phase.isVisible
+        )
         .sensoryFeedback(.success, trigger: vm.commandSuccessTick)
+        .sensoryFeedback(.selection, trigger: sliderDetentBucket)
         .onChange(of: vm.status?.limit) { _, newLimit in
             guard let newLimit, !isDraggingLimit else { return }
             draftLimit = Double(newLimit)
             customLimitText = "\(newLimit)"
         }
+        .onChange(of: vm.isWindowVisible) { _, visible in
+            if visible {
+                appeared = false
+                withAnimation(
+                    AppleMotion.resolve(.timingCurve(0.33, 1, 0.68, 1, duration: 0.18), reduceMotion: reduceMotion)
+                ) {
+                    appeared = true
+                }
+            } else {
+                appeared = false
+            }
+        }
         .onAppear {
             if let limit = vm.status?.limit {
                 draftLimit = Double(limit)
                 customLimitText = "\(limit)"
+                sliderDetentBucket = limit / 5
             }
+            appeared = true
         }
     }
 
@@ -257,10 +298,14 @@ struct BatteryHUDView: View {
     }
 
     private func chargeGaugeBar(_ s: BatteryStatus) -> some View {
+        let previewLimit = isDraggingLimit ? Int(draftLimit.rounded()) : s.limit
+        let sailingDelta = max(0, s.limit - s.sailingLower)
+        let previewSailLower = max(20, previewLimit - sailingDelta)
         let socRatio = min(max(Double(s.socPct) / 100.0, 0.0), 1.0)
-        let limitRatio = min(max(Double(s.limit) / 100.0, 0.0), 1.0)
-        let sailLowerRatio = min(max(Double(s.sailingLower) / 100.0, 0.0), limitRatio)
+        let limitRatio = min(max(Double(previewLimit) / 100.0, 0.0), 1.0)
+        let sailLowerRatio = min(max(Double(previewSailLower) / 100.0, 0.0), limitRatio)
         let barColor = stateTint(s)
+        let gaugeAnim = AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)
 
         return GeometryReader { geo in
             let w = geo.size.width
@@ -268,11 +313,12 @@ struct BatteryHUDView: View {
                 RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
                     .fill(BatteryPalette.trackFill)
 
-                if s.mode == "normal" && s.sailingEnabled && s.sailingLower < s.limit {
+                if s.mode == "normal" && s.sailingEnabled && previewSailLower < previewLimit {
                     Rectangle()
-                        .fill(BatteryPalette.chargeGreen.opacity(0.18))
+                        .fill(BatteryPalette.chargeGreen.opacity(isDraggingLimit ? 0.28 : 0.18))
                         .frame(width: max(0, (limitRatio - sailLowerRatio) * w))
                         .offset(x: sailLowerRatio * w)
+                        .animation(gaugeAnim, value: previewLimit)
                 }
 
                 RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
@@ -282,55 +328,68 @@ struct BatteryHUDView: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous))
                     .frame(width: max(8, socRatio * w))
-                    .animation(
-                        AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
-                        value: s.socPct
-                    )
+                    .animation(gaugeAnim, value: s.socPct)
 
-                if s.limit < 100 && s.mode == "normal" {
+                if previewLimit < 100 && s.mode == "normal" {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.55))
-                        .frame(width: 2, height: 14)
-                        .offset(x: max(0, min(w - 2, limitRatio * w - 1)))
+                        .fill(isDraggingLimit ? BatteryPalette.chargeGreen : Color.primary.opacity(0.60))
+                        .frame(width: isDraggingLimit ? 3 : 2, height: 14)
+                        .offset(x: max(0, min(w - 3, limitRatio * w - 1)))
+                        .animation(gaugeAnim, value: previewLimit)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous))
         }
         .frame(height: 10)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Battery charge \(s.socPct) percent, charge limit \(s.limit) percent")
+        .accessibilityLabel("Battery charge \(s.socPct) percent, charge limit \(previewLimit) percent")
     }
 
-    // MARK: - Live Power Flow (1-second tabular updates)
+    // MARK: - Live Power Flow (1-second tabular updates + animated direction pulse)
 
     private func powerFlowBand(_ s: BatteryStatus) -> some View {
-        HStack(spacing: AppleMetrics.spacingSM) {
-            metricColumn(
-                title: "System",
-                value: formatWatts(s.systemWatts),
-                symbol: "cpu",
-                tint: .primary
-            )
+        let direction: PowerFlowDirection
+        if s.isCharging {
+            direction = .charging
+        } else if !s.acPhysicallyConnected || s.smcAdapterEnabled == false {
+            direction = .discharging
+        } else if s.acPhysicallyConnected {
+            direction = .bypassAC
+        } else {
+            direction = .idle
+        }
 
-            verticalHairline
+        return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            HStack(spacing: AppleMetrics.spacingSM) {
+                metricColumn(
+                    title: "System",
+                    value: formatWatts(s.systemWatts),
+                    symbol: "cpu",
+                    tint: .primary
+                )
 
-            metricColumn(
-                title: "Adapter",
-                value: formatWatts(s.adapterWatts),
-                symbol: "powerplug",
-                tint: s.acPhysicallyConnected ? .primary : .secondary
-            )
+                verticalHairline
 
-            verticalHairline
+                metricColumn(
+                    title: "Adapter",
+                    value: formatWatts(s.adapterWatts),
+                    symbol: "powerplug",
+                    tint: s.acPhysicallyConnected ? .primary : .secondary
+                )
 
-            metricColumn(
-                title: "Battery",
-                value: formatSignedWatts(s.batteryWatts),
-                symbol: (s.batteryWatts ?? 0) > 0.1
-                    ? "arrow.up.right"
-                    : ((s.batteryWatts ?? 0) < -0.1 ? "arrow.down.right" : "minus"),
-                tint: batteryFlowTint(s.batteryWatts)
-            )
+                verticalHairline
+
+                metricColumn(
+                    title: "Battery",
+                    value: formatSignedWatts(s.batteryWatts),
+                    symbol: (s.batteryWatts ?? 0) > 0.1
+                        ? "arrow.up.right"
+                        : ((s.batteryWatts ?? 0) < -0.1 ? "arrow.down.right" : "minus"),
+                    tint: batteryFlowTint(s.batteryWatts)
+                )
+            }
+
+            PowerFlowDirectionPill(direction: direction, active: vm.isWindowVisible)
         }
     }
 
@@ -421,22 +480,11 @@ struct BatteryHUDView: View {
 
         return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
             if s.mode == "calibration" {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(
-                        s.calibrationStep ?? "Calibration active",
-                        systemImage: "arrow.trianglehead.2.clockwise.rotate.90"
-                    )
-                    .font(.subheadline.bold())
-                    .foregroundStyle(BatteryPalette.dischargeAmber)
-
-                    if let rem = s.calibrationHoldRemainingSecs, rem > 0 {
-                        Text("\(Int(ceil(Double(rem) / 60.0))) min remaining in balance hold")
-                            .font(.footnote)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.bottom, 4)
+                CalibrationStepperView(
+                    phaseKey: s.calibrationPhase,
+                    remainingSecs: s.calibrationHoldRemainingSecs,
+                    active: vm.isWindowVisible
+                )
 
                 Button("Stop calibration", systemImage: "stop.fill") {
                     vm.runCommand("calibrate stop")
@@ -569,6 +617,15 @@ struct BatteryHUDView: View {
                                 }
                             }
                         )
+                        .onChange(of: draftLimit) { _, newVal in
+                            guard isDraggingLimit else { return }
+                            let rounded = Int(newVal.rounded())
+                            customLimitText = "\(rounded)"
+                            let bucket = rounded / 5
+                            if bucket != sliderDetentBucket {
+                                sliderDetentBucket = bucket
+                            }
+                        }
                         .tint(BatteryPalette.actionAccent)
                         .disabled(!canControl)
                         .accessibilityLabel("Charge limit slider")
@@ -851,9 +908,13 @@ struct BatteryHUDView: View {
 
             Spacer()
 
-            Text(vm.pinToMenuBar ? "Menu bar pinned" : "Esc quits (0 MB)")
-                .font(.footnote)
-                .foregroundStyle(.tertiary)
+            Button("Check for updates") {
+                updater.checkForUpdates(userInitiated: true)
+            }
+            .buttonStyle(.plain)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .help("Check GitHub Releases for a newer version (⌘U)")
         }
     }
 

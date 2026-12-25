@@ -349,6 +349,169 @@ struct CraftToggleSwitch: View {
     }
 }
 
+// MARK: - 5. Power-Flow Direction Pulse (Adapter <-> System <-> Battery)
+
+enum PowerFlowDirection: Equatable {
+    case charging
+    case discharging
+    case bypassAC
+    case idle
+}
+
+struct PowerFlowDirectionPill: View {
+    let direction: PowerFlowDirection
+    let active: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var step = 0
+
+    var body: some View {
+        let tint: Color
+        let symbol: String
+        let text: String
+        switch direction {
+        case .charging:
+            tint = BatteryPalette.chargeGreen
+            symbol = "chevron.right"
+            text = "AC → Battery"
+        case .discharging:
+            tint = BatteryPalette.dischargeAmber
+            symbol = "chevron.left"
+            text = "Battery → Mac"
+        case .bypassAC:
+            tint = BatteryPalette.chargeGreen
+            symbol = "chevron.right"
+            text = "AC → Mac (bypass)"
+        case .idle:
+            tint = .secondary
+            symbol = "minus"
+            text = "Idle"
+        }
+
+        let stepAnim = AppleMotion.resolve(Animation.easeOut(duration: 0.22), reduceMotion: reduceMotion)
+
+        return HStack(spacing: 6) {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Spacer(minLength: 0)
+
+            if direction != .idle {
+                HStack(spacing: 1.5) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        let activeIdx = direction == .discharging ? (2 - step) : step
+                        let lit = !reduceMotion && active && (idx == activeIdx)
+                        Image(systemName: symbol)
+                            .font(.caption.bold())
+                            .foregroundStyle(tint.opacity(lit ? 1.0 : 0.28))
+                            .scaleEffect(lit ? 1.08 : 0.94)
+                            .animation(stepAnim, value: step)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }
+        .task(id: "\(direction)-\(active)-\(reduceMotion)") {
+            guard active, !reduceMotion, direction == .charging || direction == .discharging else {
+                step = 1
+                return
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(380))
+                if Task.isCancelled { break }
+                step = (step + 1) % 3
+            }
+        }
+    }
+}
+
+// MARK: - 6. 5-Step Calibration Progress Stepper
+
+struct CalibrationStepperView: View {
+    let phaseKey: String?
+    let remainingSecs: Int?
+    let active: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let steps: [(key: String, label: String)] = [
+        ("charging_to_100_initial", "100%"),
+        ("discharging_to_low", "15%"),
+        ("charging_to_100_final", "100%"),
+        ("holding_at_100", "1h"),
+        ("discharging_to_limit", "Limit"),
+    ]
+
+    private var currentIndex: Int {
+        guard let phaseKey else { return 0 }
+        return Self.steps.firstIndex(where: { $0.key == phaseKey }) ?? 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 0) {
+                ForEach(Array(Self.steps.enumerated()), id: \.offset) { idx, item in
+                    let completed = idx < currentIndex
+                    let isCurrent = idx == currentIndex
+
+                    VStack(spacing: 4) {
+                        ZStack {
+                            if isCurrent {
+                                StatusBeaconDot(color: BatteryPalette.dischargeAmber, active: active)
+                            } else if completed {
+                                Circle()
+                                    .fill(BatteryPalette.chargeGreen.opacity(0.18))
+                                    .frame(width: 14, height: 14)
+                                AnimatedCheckmarkShape()
+                                    .stroke(
+                                        BatteryPalette.chargeGreen,
+                                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                                    )
+                                    .frame(width: 7, height: 7)
+                            } else {
+                                Circle()
+                                    .fill(BatteryPalette.trackFill)
+                                    .frame(width: 10, height: 10)
+                            }
+                        }
+                        .frame(width: 18, height: 18)
+
+                        Text(item.label)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                isCurrent
+                                    ? BatteryPalette.dischargeAmber
+                                    : (completed ? BatteryPalette.chargeGreen : .secondary)
+                            )
+                    }
+
+                    if idx < Self.steps.count - 1 {
+                        Rectangle()
+                            .fill(completed ? BatteryPalette.chargeGreen.opacity(0.55) : BatteryPalette.hairline)
+                            .frame(height: 1.5)
+                            .frame(maxWidth: .infinity)
+                            .padding(.bottom, 16)
+                            .animation(
+                                AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
+                                value: currentIndex
+                            )
+                    }
+                }
+            }
+
+            if let rem = remainingSecs, rem > 0 {
+                Text("\(Int(ceil(Double(rem) / 60.0))) min remaining in balance hold")
+                    .font(.footnote)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 // MARK: - Tactile Button Styles (44pt Hit Targets, 0.96 Press Scale, Reduce Motion Safe)
 
 struct CraftPrimaryButtonStyle: ButtonStyle {
