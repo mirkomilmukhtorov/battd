@@ -194,6 +194,9 @@ pub struct BatterySnapshot {
     pub telemetry_system_load_w: Option<f32>,
     pub telemetry_system_power_in_w: Option<f32>,
     pub telemetry_battery_power_w: Option<f32>,
+    pub time_to_full_min: Option<u32>,
+    pub time_to_empty_min: Option<u32>,
+    pub clamshell_closed: bool,
 }
 
 impl BatterySnapshot {
@@ -285,6 +288,15 @@ pub fn read_battery() -> Result<BatterySnapshot, String> {
             (None, None, None)
         };
 
+    let time_to_full_min = dict_get_i64(dict, "AvgTimeToFull")
+        .filter(|&v| v > 0 && v < 65_535)
+        .map(|v| v as u32);
+    let time_to_empty_min = dict_get_i64(dict, "AvgTimeToEmpty")
+        .or_else(|| dict_get_i64(dict, "TimeRemaining"))
+        .filter(|&v| v > 0 && v < 65_535)
+        .map(|v| v as u32);
+    let clamshell_closed = crate::power_ops::read_clamshell_closed();
+
     Ok(BatterySnapshot {
         current_capacity_pct,
         raw_current_capacity_mah,
@@ -302,6 +314,9 @@ pub fn read_battery() -> Result<BatterySnapshot, String> {
         telemetry_system_load_w,
         telemetry_system_power_in_w,
         telemetry_battery_power_w,
+        time_to_full_min,
+        time_to_empty_min,
+        clamshell_closed,
     })
 }
 

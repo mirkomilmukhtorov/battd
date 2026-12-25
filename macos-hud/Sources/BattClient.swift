@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -14,6 +15,15 @@ struct BatteryStatus: Codable, Sendable, Equatable {
     let fullyCharged: Bool
     let externalConnected: Bool
     let acPhysicallyConnected: Bool
+    let clamshellClosed: Bool?
+    let timeToFullMin: Int?
+    let timeToEmptyMin: Int?
+    let lowPowerMode: Bool?
+    let autoLowPowerBelowPct: Int?
+    let allowDischargeInClamshell: Bool?
+    let preventSleepDuringCalibration: Bool?
+    let sleepPrevented: Bool?
+    let schedulesCount: Int?
     let voltageV: Double
     let amperageA: Double
     let tempC: Double?
@@ -54,6 +64,15 @@ struct BatteryStatus: Codable, Sendable, Equatable {
         case fullyCharged = "fully_charged"
         case externalConnected = "external_connected"
         case acPhysicallyConnected = "ac_physically_connected"
+        case clamshellClosed = "clamshell_closed"
+        case timeToFullMin = "time_to_full_min"
+        case timeToEmptyMin = "time_to_empty_min"
+        case lowPowerMode = "low_power_mode"
+        case autoLowPowerBelowPct = "auto_low_power_below_pct"
+        case allowDischargeInClamshell = "allow_discharge_in_clamshell"
+        case preventSleepDuringCalibration = "prevent_sleep_during_calibration"
+        case sleepPrevented = "sleep_prevented"
+        case schedulesCount = "schedules_count"
         case voltageV = "voltage_v"
         case amperageA = "amperage_a"
         case tempC = "temp_c"
@@ -122,6 +141,34 @@ struct BatteryStatus: Codable, Sendable, Equatable {
         }
         return "powerplug.fill"
     }
+
+    var etaLabel: String? {
+        if isCharging, let mins = timeToFullMin, mins > 0 {
+            return "\(mins / 60)h \(String(format: "%02d", mins % 60))m to full"
+        }
+        if !acPhysicallyConnected, let mins = timeToEmptyMin, mins > 0 {
+            return "\(mins / 60)h \(String(format: "%02d", mins % 60))m remaining"
+        }
+        return nil
+    }
+}
+
+struct ScheduleItem: Codable, Sendable, Identifiable, Equatable {
+    let id: Int
+    let days: String
+    let time: String
+    let action: String
+    let label: String
+    let enabled: Bool
+}
+
+struct EnergyAppItem: Sendable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let bundleIdentifier: String?
+    let pid: Int32
+    let cpuPct: Double
+    let memoryMB: Int
 }
 
 enum BattClientError: LocalizedError {
@@ -225,6 +272,19 @@ struct BattClient: Sendable {
         return try fetchReadOnlyFallback()
     }
 
+    func fetchSchedules() -> [ScheduleItem] {
+        guard let resp = try? sendRaw("schedule list"), resp.hasPrefix("OK ") else {
+            return []
+        }
+        let json = String(resp.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([ScheduleItem].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
     func sendCommand(_ command: String) throws -> String {
         let resp = try sendRaw(command).trimmingCharacters(in: .whitespacesAndNewlines)
         if resp.hasPrefix("OK") {
@@ -255,16 +315,85 @@ struct BattClient: Sendable {
         }
         throw BattClientError.daemonUnavailable("battd is not running and batt CLI was not found.")
     }
+
+    static func scanTopEnergyApps(
+        regularApps: [(name: String, bundleID: String, pid: Int32, path: String)],
+        limit: Int = 5
+    ) -> [EnergyAppItem] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid,%cpu,rss,comm"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return []
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard let output = String(data: data, encoding: .utf8) else { return [] }
+
+        var byApp: [String: (name: String, bundleID: String, pid: Int32, cpu: Double, rssKB: Int)] = [:]
+        for app in regularApps where app.bundleID != Bundle.main.bundleIdentifier {
+            byApp[app.path] = (app.name, app.bundleID, app.pid, 0.0, 0)
+        }
+
+        for line in output.split(separator: "\n").dropFirst() {
+            let parts = line.trimmingCharacters(in: .whitespaces)
+                .split(maxSplits: 3, whereSeparator: { $0.isWhitespace })
+            guard parts.count == 4,
+                  let cpu = Double(parts[1]),
+                  let rssKB = Int(parts[2])
+            else { continue }
+            let comm = String(parts[3])
+
+            // Attribute process + child helpers to their owning .app bundle
+            for app in regularApps where comm.hasPrefix(app.path) {
+                if var entry = byApp[app.path] {
+                    entry.cpu += cpu
+                    entry.rssKB += rssKB
+                    byApp[app.path] = entry
+                }
+                break
+            }
+        }
+
+        return byApp.values
+            .filter { $0.cpu >= 0.1 || $0.rssKB >= 64 * 1024 }
+            .sorted { lhs, rhs in
+                if abs(lhs.cpu - rhs.cpu) > 0.2 {
+                    return lhs.cpu > rhs.cpu
+                }
+                return lhs.rssKB > rhs.rssKB
+            }
+            .prefix(limit)
+            .map {
+                EnergyAppItem(
+                    id: $0.bundleID,
+                    name: $0.name,
+                    bundleIdentifier: $0.bundleID,
+                    pid: $0.pid,
+                    cpuPct: $0.cpu,
+                    memoryMB: $0.rssKB / 1024
+                )
+            }
+    }
 }
 
 @MainActor
 final class BatteryViewModel: ObservableObject {
     @Published private(set) var status: BatteryStatus?
+    @Published private(set) var schedules: [ScheduleItem] = []
+    @Published private(set) var topEnergyApps: [EnergyAppItem] = []
     @Published private(set) var errorMessage: String?
     @Published private(set) var feedbackMessage: String?
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var commandSuccessTick: Int = 0
     @Published var isPinned: Bool = false
+    @Published var energyExpanded: Bool = false
+    @Published var schedulesExpanded: Bool = false
 
     private let client: BattClient
     private var pollTask: Task<Void, Never>?
@@ -277,6 +406,7 @@ final class BatteryViewModel: ObservableObject {
         stopPolling()
         let client = self.client
         pollTask = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
                 let result = await Task.detached(priority: .userInitiated) {
                     Result { try client.fetchStatus() }
@@ -289,6 +419,15 @@ final class BatteryViewModel: ObservableObject {
                 case .failure(let err):
                     self.errorMessage = err.localizedDescription
                 }
+
+                if self.energyExpanded && tick % 2 == 0 {
+                    self.refreshEnergyApps()
+                }
+                if self.schedulesExpanded && tick % 5 == 0 {
+                    self.refreshSchedules()
+                }
+
+                tick += 1
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -313,6 +452,56 @@ final class BatteryViewModel: ObservableObject {
             case .failure(let err):
                 self.errorMessage = err.localizedDescription
             }
+            if self.energyExpanded {
+                self.refreshEnergyApps()
+            }
+            if self.schedulesExpanded {
+                self.refreshSchedules()
+            }
+        }
+    }
+
+    func refreshSchedules() {
+        let client = self.client
+        Task { [weak self] in
+            let list = await Task.detached(priority: .userInitiated) {
+                client.fetchSchedules()
+            }.value
+            self?.schedules = list
+        }
+    }
+
+    func refreshEnergyApps() {
+        let regularApps: [(name: String, bundleID: String, pid: Int32, path: String)] = NSWorkspace.shared.runningApplications
+            .compactMap { app in
+                guard app.activationPolicy == .regular,
+                      let bid = app.bundleIdentifier,
+                      let url = app.bundleURL
+                else { return nil }
+                return (app.localizedName ?? bid, bid, app.processIdentifier, url.path)
+            }
+        Task { [weak self] in
+            let items = await Task.detached(priority: .utility) {
+                BattClient.scanTopEnergyApps(regularApps: regularApps, limit: 5)
+            }.value
+            self?.topEnergyApps = items
+        }
+    }
+
+    func quitApp(_ item: EnergyAppItem) {
+        if let bid = item.bundleIdentifier,
+           let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bid })
+        {
+            if app.terminate() {
+                feedbackMessage = "Quit \(item.name)"
+                commandSuccessTick += 1
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    self?.refreshEnergyApps()
+                }
+            } else {
+                feedbackMessage = "\(item.name) declined quit"
+            }
         }
     }
 
@@ -326,18 +515,20 @@ final class BatteryViewModel: ObservableObject {
                 do {
                     let msg = try client.sendCommand(command)
                     let updated = try? client.fetchStatus()
-                    return Result<(String, BatteryStatus?), Error>.success((msg, updated))
+                    let scheds = client.fetchSchedules()
+                    return Result<(String, BatteryStatus?, [ScheduleItem]), Error>.success((msg, updated, scheds))
                 } catch {
-                    return Result<(String, BatteryStatus?), Error>.failure(error)
+                    return Result<(String, BatteryStatus?, [ScheduleItem]), Error>.failure(error)
                 }
             }.value
             guard let self else { return }
             self.isBusy = false
             switch outcome {
-            case .success(let (msg, updated)):
+            case .success(let (msg, updated, scheds)):
                 if let updated {
                     self.status = updated
                 }
+                self.schedules = scheds
                 self.errorMessage = nil
                 self.feedbackMessage = msg.isEmpty ? nil : msg
                 self.commandSuccessTick += 1

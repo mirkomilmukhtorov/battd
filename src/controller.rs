@@ -13,6 +13,7 @@ pub struct EvalInput {
     pub fully_charged: bool,
     pub amperage_ma: i32,
     pub temp_c: Option<f32>,
+    pub clamshell_closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct SmcAction {
     pub magsafe_led: MagSafeLed,
     pub next_timer_secs: Option<u64>,
     pub config_changed: bool,
+    pub prevent_idle_sleep: bool,
+    pub auto_low_power: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -120,12 +123,18 @@ impl Controller {
                 reason,
             };
 
+            let auto_lpm = cfg
+                .auto_low_power_below_pct
+                .map(|threshold| input.soc <= threshold);
+
             return SmcAction {
                 charging_enabled: true,
                 adapter_enabled: true,
                 magsafe_led: MagSafeLed::System,
                 next_timer_secs: None,
                 config_changed,
+                prevent_idle_sleep: false,
+                auto_low_power: auto_lpm,
             };
         }
 
@@ -153,6 +162,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Green,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: false,
+                        auto_low_power: None,
                     }
                 } else if input.soc >= 100 && input.fully_charged {
                     self.set_status(false, false, None, "Top-Up complete at 100%".into());
@@ -162,6 +173,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Green,
                         next_timer_secs: Some(120),
                         config_changed: false,
+                        prevent_idle_sleep: false,
+                        auto_low_power: None,
                     }
                 } else {
                     self.set_status(false, false, None, "Topping up to 100%".into());
@@ -171,6 +184,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Orange,
                         next_timer_secs: Some(60),
                         config_changed: false,
+                        prevent_idle_sleep: false,
+                        auto_low_power: None,
                     }
                 }
             }
@@ -189,6 +204,22 @@ impl Controller {
                         safe_target
                     );
                     normal
+                } else if input.clamshell_closed && !cfg.allow_discharge_in_clamshell {
+                    self.set_status(
+                        heat_paused,
+                        true,
+                        None,
+                        "Clamshell discharge disabled: holding on AC".into(),
+                    );
+                    SmcAction {
+                        charging_enabled: false,
+                        adapter_enabled: true,
+                        magsafe_led: MagSafeLed::Green,
+                        next_timer_secs: Some(30),
+                        config_changed: false,
+                        prevent_idle_sleep: false,
+                        auto_low_power: None,
+                    }
                 } else {
                     self.set_status(
                         heat_paused,
@@ -205,6 +236,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Off,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                        auto_low_power: None,
                     }
                 }
             }
@@ -228,6 +261,11 @@ impl Controller {
                 self.eval_normal(cfg, &input, heat_paused)
             }
         };
+
+        // On AC power: if auto Low Power Mode was configured, signal release back to normal power.
+        if cfg.auto_low_power_below_pct.is_some() {
+            action.auto_low_power = Some(false);
+        }
 
         // Respect user MagSafe LED preference.
         if !cfg.magsafe_led {
@@ -258,7 +296,8 @@ impl Controller {
     fn eval_normal(&mut self, cfg: &Config, input: &EvalInput, heat_paused: bool) -> SmcAction {
         if input.soc > cfg.limit {
             self.sailing_holding = true;
-            if cfg.auto_discharge && input.soc > MIN_LIMIT_PCT {
+            let clamshell_blocks = input.clamshell_closed && !cfg.allow_discharge_in_clamshell;
+            if cfg.auto_discharge && input.soc > MIN_LIMIT_PCT && !clamshell_blocks {
                 self.set_status(
                     heat_paused,
                     true,
@@ -274,13 +313,22 @@ impl Controller {
                     magsafe_led: MagSafeLed::Off,
                     next_timer_secs: Some(15),
                     config_changed: false,
+                    prevent_idle_sleep: false,
+                    auto_low_power: None,
                 };
             }
             self.set_status(
                 heat_paused,
                 true,
                 None,
-                format!("Above {}% limit: charging paused, running on AC", cfg.limit),
+                if clamshell_blocks && cfg.auto_discharge {
+                    format!(
+                        "Above {}% limit (clamshell discharge off): holding on AC",
+                        cfg.limit
+                    )
+                } else {
+                    format!("Above {}% limit: charging paused, running on AC", cfg.limit)
+                },
             );
             return SmcAction {
                 charging_enabled: false,
@@ -288,6 +336,8 @@ impl Controller {
                 magsafe_led: MagSafeLed::Green,
                 next_timer_secs: Some(120),
                 config_changed: false,
+                prevent_idle_sleep: false,
+                auto_low_power: None,
             };
         }
 
@@ -305,6 +355,8 @@ impl Controller {
                 magsafe_led: MagSafeLed::Green,
                 next_timer_secs: Some(120),
                 config_changed: false,
+                prevent_idle_sleep: false,
+                auto_low_power: None,
             };
         }
 
@@ -326,6 +378,8 @@ impl Controller {
                 magsafe_led: MagSafeLed::Green,
                 next_timer_secs: Some(120),
                 config_changed: false,
+                prevent_idle_sleep: false,
+                auto_low_power: None,
             };
         }
 
@@ -346,6 +400,8 @@ impl Controller {
                 magsafe_led: MagSafeLed::Green,
                 next_timer_secs: Some(15),
                 config_changed: false,
+                prevent_idle_sleep: false,
+                auto_low_power: None,
             };
         }
 
@@ -361,6 +417,8 @@ impl Controller {
             magsafe_led: MagSafeLed::Orange,
             next_timer_secs: Some(60),
             config_changed: false,
+            prevent_idle_sleep: false,
+            auto_low_power: None,
         }
     }
 
@@ -414,6 +472,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Green,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                        auto_low_power: None,
                     }
                 } else {
                     self.set_status(
@@ -428,6 +488,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Orange,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                        auto_low_power: None,
                     }
                 }
             }
@@ -466,6 +528,8 @@ impl Controller {
                     magsafe_led: MagSafeLed::Off,
                     next_timer_secs: Some(15),
                     config_changed: false,
+                    prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                    auto_low_power: None,
                 }
             }
 
@@ -504,6 +568,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Green,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                        auto_low_power: None,
                     }
                 } else {
                     self.set_status(
@@ -518,6 +584,8 @@ impl Controller {
                         magsafe_led: MagSafeLed::Orange,
                         next_timer_secs: Some(15),
                         config_changed: false,
+                        prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                        auto_low_power: None,
                     }
                 }
             }
@@ -558,6 +626,8 @@ impl Controller {
                     magsafe_led: MagSafeLed::Green,
                     next_timer_secs: Some(30),
                     config_changed: false,
+                    prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                    auto_low_power: None,
                 }
             }
 
@@ -587,6 +657,8 @@ impl Controller {
                     magsafe_led: MagSafeLed::Off,
                     next_timer_secs: Some(15),
                     config_changed: false,
+                    prevent_idle_sleep: cfg.prevent_sleep_during_calibration,
+                    auto_low_power: None,
                 }
             }
         }
@@ -610,6 +682,8 @@ impl Controller {
             },
             next_timer_secs: None,
             config_changed: false,
+            prevent_idle_sleep: false,
+            auto_low_power: None,
         }
     }
 
@@ -640,6 +714,7 @@ mod tests {
             fully_charged: soc >= 100,
             amperage_ma: 0,
             temp_c: Some(temp),
+            clamshell_closed: false,
         }
     }
 
@@ -650,6 +725,7 @@ mod tests {
             fully_charged: false,
             amperage_ma: -800,
             temp_c: Some(29.0),
+            clamshell_closed: false,
         }
     }
 
@@ -830,5 +906,39 @@ mod tests {
         let sleep_action = ctrl.action_before_sleep(&cfg, plugged(95, 28.0));
         assert!(sleep_action.adapter_enabled);
         assert!(!sleep_action.charging_enabled);
+    }
+
+    #[test]
+    fn clamshell_guard_respects_allow_discharge_flag() {
+        let mut cfg = Config::default();
+        cfg.allow_discharge_in_clamshell = false;
+        let mut ctrl = Controller::new();
+
+        let mut input = plugged(95, 28.0);
+        input.clamshell_closed = true;
+
+        let blocked = ctrl.evaluate(&mut cfg, input, 1000);
+        assert!(blocked.adapter_enabled);
+        assert!(!blocked.charging_enabled);
+
+        cfg.allow_discharge_in_clamshell = true;
+        let allowed = ctrl.evaluate(&mut cfg, input, 1010);
+        assert!(!allowed.adapter_enabled);
+    }
+
+    #[test]
+    fn auto_low_power_triggers_below_threshold_on_battery_and_clears_on_ac() {
+        let mut cfg = Config::default();
+        cfg.auto_low_power_below_pct = Some(25);
+        let mut ctrl = Controller::new();
+
+        let high = ctrl.evaluate(&mut cfg, unplugged(50), 1000);
+        assert_eq!(high.auto_low_power, Some(false));
+
+        let low = ctrl.evaluate(&mut cfg, unplugged(20), 1010);
+        assert_eq!(low.auto_low_power, Some(true));
+
+        let ac = ctrl.evaluate(&mut cfg, plugged(20, 28.0), 1020);
+        assert_eq!(ac.auto_low_power, Some(false));
     }
 }

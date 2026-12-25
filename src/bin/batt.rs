@@ -8,6 +8,7 @@ use std::time::Duration;
 use battd::battery::read_battery;
 use battd::config::{Config, DEFAULT_CONFIG_FILE, DEFAULT_SOCKET_PATH};
 use battd::controller::ControllerStatus;
+use battd::power_ops::{list_top_energy_consumers, read_low_power_mode};
 use battd::protocol::StatusReport;
 use battd::smc::{SmcClient, SmcTelemetry};
 
@@ -37,6 +38,8 @@ fn read_local_status() -> Result<StatusReport, String> {
     Ok(StatusReport {
         daemon_running: false,
         dry_run: false,
+        low_power_mode: read_low_power_mode(),
+        sleep_prevented: false,
         battery,
         smc,
         config,
@@ -88,6 +91,11 @@ fn format_daemon_status_json_human(json: &str) -> String {
     let cal_step = get("calibration_step");
     let cal_rem = get("calibration_hold_remaining_secs");
     let dis_target = get("discharge_target");
+    let lpm = get("low_power_mode");
+    let ttf = get("time_to_full_min");
+    let tte = get("time_to_empty_min");
+    let sched_count = get("schedules_count");
+    let sleep_prev = get("sleep_prevented") == "true";
 
     let charge_state = if is_charging {
         "Charging"
@@ -156,6 +164,26 @@ fn format_daemon_status_json_human(json: &str) -> String {
         }
     }
     out.push_str(&format!("Mode:          {}\n", mode_desc));
+    if is_charging && ttf != "null" && ttf != "n/a" {
+        if let Ok(mins) = ttf.parse::<u32>() {
+            out.push_str(&format!("Time to Full:  {}h {:02}m\n", mins / 60, mins % 60));
+        }
+    } else if !ac && tte != "null" && tte != "n/a" {
+        if let Ok(mins) = tte.parse::<u32>() {
+            out.push_str(&format!("Time Left:     {}h {:02}m\n", mins / 60, mins % 60));
+        }
+    }
+    let lpm_str = match lpm {
+        "true" => "ON",
+        "false" => "OFF",
+        _ => "n/a",
+    };
+    out.push_str(&format!(
+        "Power Options: Low Power {} | Schedules: {}{}\n",
+        lpm_str,
+        sched_count,
+        if sleep_prev { " | Sleep prevented" } else { "" }
+    ));
     out.push_str(&format!(
         "Daemon:        {} | SMC: {} | LED: {}\n",
         if dry_run { "running (dry-run)" } else { "running" },
@@ -251,6 +279,13 @@ fn print_help() {
            sailing <on|off|1..30>          Configure sailing band delta (default: 5%)\n\
            heat <on|off|25..50>            Configure heat protection max °C (default: 35°C)\n\
            magsafe <on|off>                Toggle MagSafe LED control\n\
+           lowpower [on|off|auto <%|off>]  Toggle macOS Low Power Mode (no sudo prompt)\n\
+           clamshell <on|off>              Allow/block discharge when lid is closed\n\
+           preventsleep <on|off>           Keep Mac awake during calibration/discharge\n\
+           schedule list                   List scheduled charging rules\n\
+           schedule add <days> <HH:MM> <act> Add schedule (e.g. weekdays 07:30 topup)\n\
+           schedule remove <id> | clear    Remove a schedule or clear all\n\
+           energy [limit]                  Show top energy-consuming apps right now\n\
            calibrate <start [low%]|stop>   Run 5-phase calibration cycle (100→15→100→1h→limit)\n\
            config                          Show daemon persisted configuration\n\
            reset                           Reset settings to defaults"
@@ -290,6 +325,25 @@ fn main() {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(2);
             run_watch(&socket_path, secs)
+        }
+        "energy" => {
+            let limit = args
+                .get(1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8);
+            let apps = list_top_energy_consumers(limit);
+            if apps.is_empty() {
+                println!("No high-energy user apps currently active.");
+            } else {
+                println!("{:<24} {:>7} {:>9} {:>6}", "APP", "CPU", "RAM", "PROCS");
+                for app in apps {
+                    println!(
+                        "{:<24} {:>6.1}% {:>6} MB {:>6}",
+                        app.name, app.cpu_pct, app.memory_mb, app.proc_count
+                    );
+                }
+            }
+            Ok(())
         }
         _ => {
             let cmd = args.join(" ");

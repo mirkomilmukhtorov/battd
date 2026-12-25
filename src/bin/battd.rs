@@ -15,7 +15,12 @@ use battd::config::{
 };
 use battd::controller::{Controller, EvalInput, SmcAction};
 use battd::power_events::{run_event_loop, EventHandler, LoopEvent};
+use battd::power_ops::{read_low_power_mode, set_low_power_mode, SleepAssertion};
 use battd::protocol::StatusReport;
+use battd::schedule::{
+    due_schedules, local_clock_from_unix, next_schedule_delay_secs, parse_days, parse_hhmm,
+    schedules_to_json, ScheduleAction, ScheduleEntry,
+};
 use battd::smc::{MagSafeLed, SmcClient};
 
 #[repr(C)]
@@ -53,6 +58,9 @@ struct Daemon {
     listener: UnixListener,
     dry_run: bool,
     last_applied: Option<AppliedSmcState>,
+    sleep_assertion: SleepAssertion,
+    last_schedule_minute_key: Option<u64>,
+    auto_low_power_engaged: bool,
 }
 
 impl Daemon {
@@ -69,6 +77,7 @@ impl Daemon {
             fully_charged: bat.fully_charged,
             amperage_ma: bat.amperage_ma,
             temp_c,
+            clamshell_closed: bat.clamshell_closed,
         };
         Ok((bat, smc_tel, input))
     }
@@ -146,7 +155,67 @@ impl Daemon {
         }
     }
 
+    fn process_due_schedules(&mut self, unix_now: u64) -> bool {
+        if self.config.schedules.is_empty() {
+            return false;
+        }
+        let clock = local_clock_from_unix(unix_now);
+        let due = due_schedules(&self.config.schedules, clock, self.last_schedule_minute_key);
+        if due.is_empty() {
+            return false;
+        }
+        self.last_schedule_minute_key = Some(clock.minute_key);
+        let mut changed = false;
+        for entry in due {
+            eprintln!(
+                "[battd] schedule #{} fired: {}",
+                entry.id,
+                entry.action.display_label()
+            );
+            match entry.action {
+                ScheduleAction::TopUp => {
+                    self.config.mode = OperatingMode::TopUp;
+                    self.controller.reset_runtime_flags();
+                    changed = true;
+                }
+                ScheduleAction::Limit(n) => {
+                    self.config.limit = n;
+                    self.config.mode = OperatingMode::Normal;
+                    self.controller.reset_runtime_flags();
+                    changed = true;
+                }
+                ScheduleAction::Discharge(n) => {
+                    self.config.mode = OperatingMode::ForceDischarge { target: n };
+                    changed = true;
+                }
+                ScheduleAction::Calibrate => {
+                    self.config.mode = OperatingMode::Calibration {
+                        phase: CalibrationPhase::ChargingToFull1,
+                        phase_started_unix: unix_now,
+                    };
+                    self.controller.reset_runtime_flags();
+                    changed = true;
+                }
+                ScheduleAction::LowPowerOn => {
+                    let _ = set_low_power_mode(true, self.dry_run);
+                    self.auto_low_power_engaged = false;
+                }
+                ScheduleAction::LowPowerOff => {
+                    let _ = set_low_power_mode(false, self.dry_run);
+                    self.auto_low_power_engaged = false;
+                }
+            }
+        }
+        if changed {
+            self.save_config();
+        }
+        changed
+    }
+
     fn reconcile(&mut self, force_smc: bool) -> Option<u64> {
+        let unix_now = now_unix();
+        let schedule_fired = self.process_due_schedules(unix_now);
+
         let (_, _, input) = match self.read_eval_input() {
             Ok(v) => v,
             Err(e) => {
@@ -155,12 +224,37 @@ impl Daemon {
             }
         };
 
-        let action = self.controller.evaluate(&mut self.config, input, now_unix());
+        let action = self.controller.evaluate(&mut self.config, input, unix_now);
         if action.config_changed {
             self.save_config();
         }
-        self.apply_smc(&action, force_smc);
-        action.next_timer_secs
+        self.apply_smc(&action, force_smc || schedule_fired);
+
+        // Hold or release PreventUserIdleSystemSleep during calibration / force discharge.
+        self.sleep_assertion
+            .set_active(action.prevent_idle_sleep, "battd calibration/discharge");
+
+        // Auto Low Power Mode (only releases if battd itself engaged it).
+        if let Some(want_lpm) = action.auto_low_power {
+            if want_lpm && !self.auto_low_power_engaged {
+                if set_low_power_mode(true, self.dry_run).is_ok() {
+                    self.auto_low_power_engaged = true;
+                }
+            } else if !want_lpm && self.auto_low_power_engaged {
+                if set_low_power_mode(false, self.dry_run).is_ok() {
+                    self.auto_low_power_engaged = false;
+                }
+            }
+        }
+
+        // Combine policy timer with next scheduled event (0 busy polling!).
+        let sched_delay = next_schedule_delay_secs(&self.config.schedules, local_clock_from_unix(unix_now));
+        match (action.next_timer_secs, sched_delay) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn build_status(&self) -> Result<StatusReport, String> {
@@ -168,6 +262,8 @@ impl Daemon {
         Ok(StatusReport {
             daemon_running: true,
             dry_run: self.dry_run,
+            low_power_mode: read_low_power_mode(),
+            sleep_prevented: self.sleep_assertion.is_active(),
             battery,
             smc,
             config: self.config.clone(),
@@ -365,6 +461,136 @@ impl Daemon {
                 }
                 _ => "ERR usage: magsafe <on|off>\n".into(),
             },
+            "lowpower" => match parts.get(1).copied() {
+                Some("on") | Some("true") => match set_low_power_mode(true, self.dry_run) {
+                    Ok(()) => {
+                        self.auto_low_power_engaged = false;
+                        "OK Low Power Mode enabled\n".into()
+                    }
+                    Err(e) => format!("ERR {}\n", e),
+                },
+                Some("off") | Some("false") => match set_low_power_mode(false, self.dry_run) {
+                    Ok(()) => {
+                        self.auto_low_power_engaged = false;
+                        "OK Low Power Mode disabled\n".into()
+                    }
+                    Err(e) => format!("ERR {}\n", e),
+                },
+                Some("auto") => match parts.get(2).copied() {
+                    Some("off") | Some("none") => {
+                        self.config.auto_low_power_below_pct = None;
+                        self.auto_low_power_engaged = false;
+                        self.save_config();
+                        needs_reconcile = true;
+                        "OK Auto Low Power Mode disabled\n".into()
+                    }
+                    Some(pct_s) => match pct_s.parse::<u8>() {
+                        Ok(pct) if (5..=80).contains(&pct) => {
+                            self.config.auto_low_power_below_pct = Some(pct);
+                            self.save_config();
+                            needs_reconcile = true;
+                            format!("OK Auto Low Power Mode enabled below {}% on battery\n", pct)
+                        }
+                        _ => "ERR usage: lowpower auto <5..80|off>\n".into(),
+                    },
+                    None => "ERR usage: lowpower auto <5..80|off>\n".into(),
+                },
+                None => match read_low_power_mode() {
+                    Some(true) => "OK Low Power Mode is ON\n".into(),
+                    Some(false) => "OK Low Power Mode is OFF\n".into(),
+                    None => "ERR unable to read Low Power Mode\n".into(),
+                },
+                _ => "ERR usage: lowpower [on|off|auto <5..80|off>]\n".into(),
+            },
+            "clamshell" => match parts.get(1).copied() {
+                Some("on") | Some("true") => {
+                    self.config.allow_discharge_in_clamshell = true;
+                    self.save_config();
+                    needs_reconcile = true;
+                    "OK clamshell discharge allowed\n".into()
+                }
+                Some("off") | Some("false") => {
+                    self.config.allow_discharge_in_clamshell = false;
+                    self.save_config();
+                    needs_reconcile = true;
+                    "OK clamshell discharge disabled\n".into()
+                }
+                _ => "ERR usage: clamshell <on|off>\n".into(),
+            },
+            "preventsleep" => match parts.get(1).copied() {
+                Some("on") | Some("true") => {
+                    self.config.prevent_sleep_during_calibration = true;
+                    self.save_config();
+                    needs_reconcile = true;
+                    "OK prevent sleep during calibration/discharge enabled\n".into()
+                }
+                Some("off") | Some("false") => {
+                    self.config.prevent_sleep_during_calibration = false;
+                    self.sleep_assertion.set_active(false, "");
+                    self.save_config();
+                    needs_reconcile = true;
+                    "OK prevent sleep during calibration/discharge disabled\n".into()
+                }
+                _ => "ERR usage: preventsleep <on|off>\n".into(),
+            },
+            "schedule" => match parts.get(1).copied() {
+                Some("list") | None => format!("OK {}\n", schedules_to_json(&self.config.schedules)),
+                Some("add") => {
+                    if parts.len() < 5 {
+                        "ERR usage: schedule add <daily|weekdays|weekends|mon,wed> <HH:MM> <topup|limit:N|discharge:N|calibrate|lowpower:on|lowpower:off>\n".into()
+                    } else {
+                        match (
+                            parse_days(parts[2]),
+                            parse_hhmm(parts[3]),
+                            ScheduleAction::parse(parts[4]),
+                        ) {
+                            (Ok(days_mask), Ok((hour, minute)), Ok(action)) => {
+                                let id = self.config.next_schedule_id();
+                                let entry = ScheduleEntry {
+                                    id,
+                                    days_mask,
+                                    hour,
+                                    minute,
+                                    action,
+                                    enabled: true,
+                                };
+                                let label = entry.action.display_label();
+                                self.config.schedules.push(entry);
+                                self.save_config();
+                                needs_reconcile = true;
+                                format!(
+                                    "OK added schedule #{} ({} {:02}:{:02} → {})\n",
+                                    id, parts[2], hour, minute, label
+                                )
+                            }
+                            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                                format!("ERR {}\n", e)
+                            }
+                        }
+                    }
+                }
+                Some("remove") | Some("rm") | Some("delete") => match parts.get(2).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(id) => {
+                        let before = self.config.schedules.len();
+                        self.config.schedules.retain(|s| s.id != id);
+                        if self.config.schedules.len() < before {
+                            self.save_config();
+                            needs_reconcile = true;
+                            format!("OK removed schedule #{}\n", id)
+                        } else {
+                            format!("ERR schedule #{} not found\n", id)
+                        }
+                    }
+                    None => "ERR usage: schedule remove <id>\n".into(),
+                },
+                Some("clear") => {
+                    self.config.schedules.clear();
+                    self.save_config();
+                    needs_reconcile = true;
+                    "OK cleared all schedules\n".into()
+                }
+                _ => "ERR usage: schedule <list|add|remove <id>|clear>\n".into(),
+            },
             "calibrate" => match parts.get(1).copied() {
                 Some("start") => {
                     if let Some(low_s) = parts.get(2) {
@@ -444,6 +670,7 @@ impl EventHandler for Daemon {
                 self.reconcile(true)
             }
             LoopEvent::WillSleep => {
+                self.sleep_assertion.set_active(false, "");
                 if let Ok((_, _, input)) = self.read_eval_input() {
                     let sleep_action = self.controller.action_before_sleep(&self.config, input);
                     self.apply_smc(&sleep_action, true);
@@ -613,6 +840,9 @@ fn main() {
         listener,
         dry_run,
         last_applied: None,
+        sleep_assertion: SleepAssertion::default(),
+        last_schedule_minute_key: None,
+        auto_low_power_engaged: false,
     };
 
     let initial_timer = daemon.reconcile(true);
@@ -621,8 +851,9 @@ fn main() {
         eprintln!("[battd] event loop error: {}", e);
     }
 
-    // Failsafe shutdown: restore normal charging & remove socket.
+    // Failsafe shutdown: release sleep assertion, restore normal charging & remove socket.
     eprintln!("[battd] shutting down cleanly...");
+    daemon.sleep_assertion.set_active(false, "");
     if !daemon.dry_run {
         daemon.smc.reset_safe();
     }

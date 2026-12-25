@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests
+        run: cargo test
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Validate plist and shell scripts
+        run: |
+          plutil -lint launchd/com.mirko.battd.plist
+          plutil -lint macos-hud/Info.plist
+          bash -n scripts/install.sh scripts/uninstall.sh scripts/shortcut-toggle.sh macos-hud/build_app.sh
+
+      - name: Build Battery.app HUD
+        run: ./macos-hud/build_app.sh

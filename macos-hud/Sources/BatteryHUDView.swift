@@ -29,7 +29,7 @@ struct BatteryHUDView: View {
                     healthAndElectricalBand(s)
                     hairline
                     actionBand(s)
-                    controlsDisclosure(s)
+                    disclosuresBand(s)
                     footerRow(s)
                 } else if let err = vm.errorMessage {
                     ContentUnavailableView(
@@ -51,7 +51,7 @@ struct BatteryHUDView: View {
             }
             .padding(AppleMetrics.spacingLG)
         }
-        .frame(width: 348)
+        .frame(width: 356)
         .fixedSize(horizontal: true, vertical: true)
         .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous))
         .overlay {
@@ -126,7 +126,7 @@ struct BatteryHUDView: View {
                         .foregroundStyle(stateTint(s))
                         .contentTransition(.symbolEffect(.replace))
 
-                    Text(modeSubtitle(s))
+                    Text(heroSubtitle(s))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -151,7 +151,6 @@ struct BatteryHUDView: View {
                 RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
                     .fill(BatteryPalette.trackFill)
 
-                // Subtle sailing band preview when in normal mode
                 if s.mode == "normal" && s.sailingEnabled && s.sailingLower < s.limit {
                     Rectangle()
                         .fill(BatteryPalette.chargeGreen.opacity(0.18))
@@ -159,7 +158,6 @@ struct BatteryHUDView: View {
                         .offset(x: sailLowerRatio * w)
                 }
 
-                // Current SoC fill
                 RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
                     .fill(barColor)
                     .frame(width: max(8, socRatio * w))
@@ -168,7 +166,6 @@ struct BatteryHUDView: View {
                         value: s.socPct
                     )
 
-                // Target charge limit tick marker
                 if s.limit < 100 && s.mode == "normal" {
                     Rectangle()
                         .fill(Color.primary.opacity(0.55))
@@ -326,7 +323,6 @@ struct BatteryHUDView: View {
                 .buttonStyle(CraftPrimaryButtonStyle(accent: BatteryPalette.heatOrange))
                 .disabled(!canControl)
             } else {
-                // Single primary CTA: flip between normal cap and 100% top-up
                 if s.mode == "topup" {
                     Button("Return to \(s.limit)% limit", systemImage: "checkmark.shield.fill") {
                         vm.runCommand("topup cancel")
@@ -374,46 +370,56 @@ struct BatteryHUDView: View {
         }
     }
 
-    // MARK: - Collapsible Limit & Protection Controls
+    // MARK: - Collapsible Pro Disclosures (0 CPU/RAM cost when collapsed)
+
+    private func disclosuresBand(_ s: BatteryStatus) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            controlsDisclosure(s)
+            hairline
+            energyAppsDisclosure()
+            hairline
+            schedulesDisclosure(s)
+        }
+    }
 
     private func controlsDisclosure(_ s: BatteryStatus) -> some View {
-        VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
-            Button {
+        let canControl = s.daemonRunning && !vm.isBusy
+        return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            disclosureHeader(
+                title: "Limit, Low Power & protections",
+                symbol: "slider.horizontal.3",
+                badge: s.lowPowerMode == true ? "LPM" : nil,
+                isExpanded: showControls
+            ) {
                 withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
                     showControls.toggle()
                 }
-            } label: {
-                HStack {
-                    Label("Limit & protections", systemImage: "slider.horizontal.3")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Image(systemName: showControls ? "chevron.up" : "chevron.down")
-                        .font(.footnote.bold())
-                        .foregroundStyle(.secondary)
-                }
-                .frame(minHeight: AppleMetrics.minTarget)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
             if showControls {
                 VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
-                    // Quick limit presets
                     HStack(spacing: AppleMetrics.spacingXS) {
                         ForEach([60, 70, 80, 90], id: \.self) { pct in
                             Button("\(pct)%") {
                                 vm.runCommand("limit \(pct)")
                             }
                             .buttonStyle(CraftSecondaryButtonStyle(active: s.limit == pct && s.mode == "normal"))
-                            .disabled(!s.daemonRunning || vm.isBusy)
+                            .disabled(!canControl)
                         }
+                    }
+
+                    toggleRow(
+                        title: "Low Power Mode",
+                        isOn: s.lowPowerMode ?? false,
+                        enabled: canControl
+                    ) { next in
+                        vm.runCommand(next ? "lowpower on" : "lowpower off")
                     }
 
                     toggleRow(
                         title: "Auto-discharge above limit",
                         isOn: s.autoDischarge,
-                        enabled: s.daemonRunning && !vm.isBusy
+                        enabled: canControl
                     ) { next in
                         vm.runCommand(next ? "discharge auto on" : "discharge auto off")
                     }
@@ -421,7 +427,7 @@ struct BatteryHUDView: View {
                     toggleRow(
                         title: "Sailing mode (\(s.sailingLower)–\(s.limit)%)",
                         isOn: s.sailingEnabled,
-                        enabled: s.daemonRunning && !vm.isBusy
+                        enabled: canControl
                     ) { next in
                         vm.runCommand(next ? "sailing on" : "sailing off")
                     }
@@ -429,15 +435,180 @@ struct BatteryHUDView: View {
                     toggleRow(
                         title: String(format: "Heat protection (%.0f °C)", s.maxTempC),
                         isOn: s.heatProtectionEnabled,
-                        enabled: s.daemonRunning && !vm.isBusy
+                        enabled: canControl
                     ) { next in
                         vm.runCommand(next ? "heat on" : "heat off")
                     }
+
+                    toggleRow(
+                        title: "Allow clamshell discharge",
+                        isOn: s.allowDischargeInClamshell ?? true,
+                        enabled: canControl
+                    ) { next in
+                        vm.runCommand(next ? "clamshell on" : "clamshell off")
+                    }
+
+                    toggleRow(
+                        title: "Keep awake during calibration",
+                        isOn: s.preventSleepDuringCalibration ?? true,
+                        enabled: canControl
+                    ) { next in
+                        vm.runCommand(next ? "preventsleep on" : "preventsleep off")
+                    }
                 }
-                .padding(.bottom, 4)
+                .padding(.bottom, AppleMetrics.spacingSM)
                 .transition(.opacity)
             }
         }
+    }
+
+    private func energyAppsDisclosure() -> some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            disclosureHeader(
+                title: "Apps using significant energy",
+                symbol: "flame",
+                badge: vm.energyExpanded && !vm.topEnergyApps.isEmpty ? "\(vm.topEnergyApps.count)" : nil,
+                isExpanded: vm.energyExpanded
+            ) {
+                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
+                    vm.energyExpanded.toggle()
+                }
+                if vm.energyExpanded {
+                    vm.refreshEnergyApps()
+                }
+            }
+
+            if vm.energyExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    if vm.topEnergyApps.isEmpty {
+                        Text("No high-energy apps detected.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(vm.topEnergyApps) { app in
+                            HStack(spacing: AppleMetrics.spacingXS) {
+                                Text(app.name)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(String(format: "%.1f%% · %d MB", app.cpuPct, app.memoryMB))
+                                    .font(.footnote)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                Button("Quit") {
+                                    vm.quitApp(app)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .accessibilityLabel("Quit \(app.name)")
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, AppleMetrics.spacingSM)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func schedulesDisclosure(_ s: BatteryStatus) -> some View {
+        let canControl = s.daemonRunning && !vm.isBusy
+        let count = s.schedulesCount ?? vm.schedules.count
+        return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            disclosureHeader(
+                title: "Schedules",
+                symbol: "calendar.badge.clock",
+                badge: count > 0 ? "\(count)" : nil,
+                isExpanded: vm.schedulesExpanded
+            ) {
+                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
+                    vm.schedulesExpanded.toggle()
+                }
+                if vm.schedulesExpanded {
+                    vm.refreshSchedules()
+                }
+            }
+
+            if vm.schedulesExpanded {
+                VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+                    if vm.schedules.isEmpty {
+                        Text("No schedules configured yet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(vm.schedules) { sched in
+                            HStack(spacing: AppleMetrics.spacingXS) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(sched.label)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                    Text("\(sched.days) · \(sched.time)")
+                                        .font(.footnote)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Remove schedule", systemImage: "trash") {
+                                    vm.runCommand("schedule remove \(sched.id)")
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(CraftIconButtonStyle())
+                                .disabled(!canControl)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: AppleMetrics.spacingXS) {
+                        Button("Weekdays 07:30 Top up", systemImage: "plus") {
+                            vm.runCommand("schedule add weekdays 07:30 topup")
+                        }
+                        .buttonStyle(CraftSecondaryButtonStyle())
+                        .disabled(!canControl)
+
+                        Button("Daily 22:00 80%", systemImage: "plus") {
+                            vm.runCommand("schedule add daily 22:00 limit:80")
+                        }
+                        .buttonStyle(CraftSecondaryButtonStyle())
+                        .disabled(!canControl)
+                    }
+                }
+                .padding(.bottom, AppleMetrics.spacingSM)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func disclosureHeader(
+        title: String,
+        symbol: String,
+        badge: String?,
+        isExpanded: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: AppleMetrics.spacingXS) {
+                Label(title, systemImage: symbol)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let badge {
+                    Text(badge)
+                        .font(.caption.bold())
+                        .monospacedDigit()
+                        .foregroundStyle(BatteryPalette.chargeGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(BatteryPalette.chargeGreen.opacity(0.14), in: Capsule())
+                }
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.footnote.bold())
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: AppleMetrics.minTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func toggleRow(
@@ -521,7 +692,10 @@ struct BatteryHUDView: View {
         return .secondary
     }
 
-    private func modeSubtitle(_ s: BatteryStatus) -> String {
+    private func heroSubtitle(_ s: BatteryStatus) -> String {
+        if let eta = s.etaLabel {
+            return eta
+        }
         switch s.mode {
         case "topup":
             return "Top up to 100% · resets on unplug"

@@ -2,6 +2,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::schedule::ScheduleEntry;
+
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/battd.sock";
 pub const DEFAULT_CONFIG_DIR: &str = "/Library/Application Support/battd";
 pub const DEFAULT_CONFIG_FILE: &str = "/Library/Application Support/battd/config.conf";
@@ -85,8 +87,12 @@ pub struct Config {
     pub max_temp_c: f32,
     pub magsafe_led: bool,
     pub disable_charging_before_sleep: bool,
+    pub allow_discharge_in_clamshell: bool,
+    pub prevent_sleep_during_calibration: bool,
+    pub auto_low_power_below_pct: Option<u8>,
     pub calibration_low_pct: u8,
     pub calibration_hold_secs: u64,
+    pub schedules: Vec<ScheduleEntry>,
     pub mode: OperatingMode,
 }
 
@@ -101,14 +107,21 @@ impl Default for Config {
             max_temp_c: 35.0,
             magsafe_led: true,
             disable_charging_before_sleep: true,
+            allow_discharge_in_clamshell: true,
+            prevent_sleep_during_calibration: true,
+            auto_low_power_below_pct: None,
             calibration_low_pct: 15,
             calibration_hold_secs: 3600,
+            schedules: Vec::new(),
             mode: OperatingMode::Normal,
         }
     }
 }
 
 impl Config {
+    pub fn next_schedule_id(&self) -> u32 {
+        self.schedules.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
     pub fn sailing_lower(&self) -> u8 {
         if self.sailing_enabled {
             self.limit.saturating_sub(self.sailing_delta).max(MIN_LIMIT_PCT)
@@ -186,6 +199,28 @@ impl Config {
                         cfg.disable_charging_before_sleep = b;
                     }
                 }
+                "allow_discharge_in_clamshell" => {
+                    if let Ok(b) = v.parse::<bool>() {
+                        cfg.allow_discharge_in_clamshell = b;
+                    }
+                }
+                "prevent_sleep_during_calibration" => {
+                    if let Ok(b) = v.parse::<bool>() {
+                        cfg.prevent_sleep_during_calibration = b;
+                    }
+                }
+                "auto_low_power_below_pct" => {
+                    if v == "none" || v == "off" || v.is_empty() {
+                        cfg.auto_low_power_below_pct = None;
+                    } else if let Ok(n) = v.parse::<u8>() {
+                        cfg.auto_low_power_below_pct = Some(n.clamp(5, 80));
+                    }
+                }
+                "schedule" => {
+                    if let Some(entry) = ScheduleEntry::parse_serialized(v) {
+                        cfg.schedules.push(entry);
+                    }
+                }
                 "calibration_low_pct" => {
                     if let Ok(n) = v.parse::<u8>() {
                         cfg.calibration_low_pct =
@@ -254,6 +289,18 @@ impl Config {
             self.disable_charging_before_sleep
         ));
         out.push_str(&format!(
+            "allow_discharge_in_clamshell={}\n",
+            self.allow_discharge_in_clamshell
+        ));
+        out.push_str(&format!(
+            "prevent_sleep_during_calibration={}\n",
+            self.prevent_sleep_during_calibration
+        ));
+        match self.auto_low_power_below_pct {
+            Some(pct) => out.push_str(&format!("auto_low_power_below_pct={}\n", pct)),
+            None => out.push_str("auto_low_power_below_pct=none\n"),
+        }
+        out.push_str(&format!(
             "calibration_low_pct={}\n",
             self.calibration_low_pct
         ));
@@ -261,6 +308,9 @@ impl Config {
             "calibration_hold_secs={}\n",
             self.calibration_hold_secs
         ));
+        for sched in &self.schedules {
+            out.push_str(&format!("schedule={}\n", sched.serialize()));
+        }
         out.push_str(&format!("mode={}\n", self.mode.name()));
         match self.mode {
             OperatingMode::ForceDischarge { target } => {
@@ -320,8 +370,19 @@ mod tests {
             max_temp_c: 36.5,
             magsafe_led: false,
             disable_charging_before_sleep: true,
+            allow_discharge_in_clamshell: false,
+            prevent_sleep_during_calibration: true,
+            auto_low_power_below_pct: Some(25),
             calibration_low_pct: 18,
             calibration_hold_secs: 1800,
+            schedules: vec![ScheduleEntry {
+                id: 1,
+                days_mask: crate::schedule::DAYS_WEEKDAYS,
+                hour: 7,
+                minute: 30,
+                action: crate::schedule::ScheduleAction::TopUp,
+                enabled: true,
+            }],
             mode: OperatingMode::Calibration {
                 phase: CalibrationPhase::HoldingFull,
                 phase_started_unix: 1_750_000_000,

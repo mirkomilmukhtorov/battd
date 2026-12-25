@@ -7,6 +7,8 @@ use crate::smc::SmcTelemetry;
 pub struct StatusReport {
     pub daemon_running: bool,
     pub dry_run: bool,
+    pub low_power_mode: Option<bool>,
+    pub sleep_prevented: bool,
     pub battery: BatterySnapshot,
     pub smc: SmcTelemetry,
     pub config: Config,
@@ -86,6 +88,15 @@ impl StatusReport {
 \"fully_charged\":{},\
 \"external_connected\":{},\
 \"ac_physically_connected\":{},\
+\"clamshell_closed\":{},\
+\"time_to_full_min\":{},\
+\"time_to_empty_min\":{},\
+\"low_power_mode\":{},\
+\"auto_low_power_below_pct\":{},\
+\"allow_discharge_in_clamshell\":{},\
+\"prevent_sleep_during_calibration\":{},\
+\"sleep_prevented\":{},\
+\"schedules_count\":{},\
 \"voltage_v\":{:.3},\
 \"amperage_a\":{:.3},\
 \"temp_c\":{},\
@@ -125,6 +136,15 @@ impl StatusReport {
             self.battery.fully_charged,
             self.battery.external_connected,
             ac_connected,
+            self.battery.clamshell_closed,
+            opt_u32_json(self.battery.time_to_full_min),
+            opt_u32_json(self.battery.time_to_empty_min),
+            opt_bool_json(self.low_power_mode),
+            opt_u32_json(self.config.auto_low_power_below_pct.map(u32::from)),
+            self.config.allow_discharge_in_clamshell,
+            self.config.prevent_sleep_during_calibration,
+            self.sleep_prevented,
+            self.config.schedules.len(),
             self.battery.voltage_mv as f64 / 1000.0,
             self.battery.amperage_ma as f64 / 1000.0,
             opt_f32_json(effective_temp),
