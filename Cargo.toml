@@ -1,0 +1,26 @@
+[package]
+name = "battd"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-low-RAM Apple Silicon battery charge limiter, power telemetry, and calibration daemon"
+
+[lib]
+name = "battd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "battd"
+path = "src/bin/battd.rs"
+
+[[bin]]
+name = "batt"
+path = "src/bin/batt.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

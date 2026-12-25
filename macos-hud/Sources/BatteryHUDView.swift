@@ -1,0 +1,558 @@
+import SwiftUI
+
+struct BatteryHUDView: View {
+    @ObservedObject var vm: BatteryViewModel
+    let onClose: () -> Void
+    let onTogglePin: () -> Void
+
+    @State private var showControls = false
+    @State private var showCalibrationConfirm = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if reduceTransparency {
+                BatteryPalette.surfaceSolid
+            } else {
+                NativeHudBackground(reduceTransparency: false)
+            }
+
+            VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
+                headerRow
+
+                if let s = vm.status {
+                    heroChargeBand(s)
+                    hairline
+                    powerFlowBand(s)
+                    hairline
+                    healthAndElectricalBand(s)
+                    hairline
+                    actionBand(s)
+                    controlsDisclosure(s)
+                    footerRow(s)
+                } else if let err = vm.errorMessage {
+                    ContentUnavailableView(
+                        "Battery telemetry unavailable",
+                        systemImage: "battery.0percent",
+                        description: Text(err)
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 180)
+                } else {
+                    HStack(spacing: AppleMetrics.spacingSM) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Reading battery telemetry…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 160)
+                }
+            }
+            .padding(AppleMetrics.spacingLG)
+        }
+        .frame(width: 348)
+        .fixedSize(horizontal: true, vertical: true)
+        .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous)
+                .strokeBorder(BatteryPalette.hairline, lineWidth: 1)
+        }
+        .confirmationDialog(
+            "Start battery calibration?",
+            isPresented: $showCalibrationConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Start calibration") {
+                vm.runCommand("calibrate start")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "Runs a 5-step cycle: charge to 100%, discharge to 15%, recharge to 100%, hold 1 hour, then return to your charge limit. Keep your charger plugged in."
+            )
+        }
+        .sensoryFeedback(.success, trigger: vm.commandSuccessTick)
+    }
+
+    // MARK: - Header
+
+    private var headerRow: some View {
+        HStack(spacing: AppleMetrics.spacingXS) {
+            Label("Battery", systemImage: "bolt.batteryblock.fill")
+                .font(.headline)
+                .tracking(-0.2)
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            Button {
+                onTogglePin()
+            } label: {
+                Image(systemName: vm.isPinned ? "pin.fill" : "pin")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(CraftIconButtonStyle(active: vm.isPinned))
+            .accessibilityLabel(vm.isPinned ? "Unpin window" : "Pin window open")
+            .help(vm.isPinned ? "Unpin window (⌘P)" : "Keep window open when clicking away (⌘P)")
+
+            Button {
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(CraftIconButtonStyle())
+            .accessibilityLabel("Close Battery")
+            .help("Close and free RAM (Esc)")
+        }
+        .padding(.vertical, -8)
+    }
+
+    // MARK: - Hero Charge & Precision Limit Gauge
+
+    private func heroChargeBand(_ s: BatteryStatus) -> some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
+            HStack(alignment: .firstTextBaseline, spacing: AppleMetrics.spacingSM) {
+                Text("\(s.socPct)%")
+                    .font(.largeTitle.bold())
+                    .tracking(-0.5)
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(.primary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(s.stateLabel, systemImage: s.stateSymbol)
+                        .font(.subheadline.bold())
+                        .foregroundStyle(stateTint(s))
+                        .contentTransition(.symbolEffect(.replace))
+
+                    Text(modeSubtitle(s))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            chargeGaugeBar(s)
+        }
+    }
+
+    private func chargeGaugeBar(_ s: BatteryStatus) -> some View {
+        let socRatio = min(max(Double(s.socPct) / 100.0, 0.0), 1.0)
+        let limitRatio = min(max(Double(s.limit) / 100.0, 0.0), 1.0)
+        let sailLowerRatio = min(max(Double(s.sailingLower) / 100.0, 0.0), limitRatio)
+        let barColor = stateTint(s)
+
+        return GeometryReader { geo in
+            let w = geo.size.width
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
+                    .fill(BatteryPalette.trackFill)
+
+                // Subtle sailing band preview when in normal mode
+                if s.mode == "normal" && s.sailingEnabled && s.sailingLower < s.limit {
+                    Rectangle()
+                        .fill(BatteryPalette.chargeGreen.opacity(0.18))
+                        .frame(width: max(0, (limitRatio - sailLowerRatio) * w))
+                        .offset(x: sailLowerRatio * w)
+                }
+
+                // Current SoC fill
+                RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
+                    .fill(barColor)
+                    .frame(width: max(8, socRatio * w))
+                    .animation(
+                        AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
+                        value: s.socPct
+                    )
+
+                // Target charge limit tick marker
+                if s.limit < 100 && s.mode == "normal" {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.55))
+                        .frame(width: 2, height: 14)
+                        .offset(x: max(0, min(w - 2, limitRatio * w - 1)))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous))
+        }
+        .frame(height: 10)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Battery charge \(s.socPct) percent, charge limit \(s.limit) percent")
+    }
+
+    // MARK: - Live Power Flow (1-second tabular updates)
+
+    private func powerFlowBand(_ s: BatteryStatus) -> some View {
+        HStack(spacing: AppleMetrics.spacingSM) {
+            metricColumn(
+                title: "System",
+                value: formatWatts(s.systemWatts),
+                symbol: "cpu",
+                tint: .primary
+            )
+
+            verticalHairline
+
+            metricColumn(
+                title: "Adapter",
+                value: formatWatts(s.adapterWatts),
+                symbol: "powerplug",
+                tint: s.acPhysicallyConnected ? .primary : .secondary
+            )
+
+            verticalHairline
+
+            metricColumn(
+                title: "Battery",
+                value: formatSignedWatts(s.batteryWatts),
+                symbol: (s.batteryWatts ?? 0) > 0.1
+                    ? "arrow.up.right"
+                    : ((s.batteryWatts ?? 0) < -0.1 ? "arrow.down.right" : "minus"),
+                tint: batteryFlowTint(s.batteryWatts)
+            )
+        }
+    }
+
+    private func metricColumn(title: String, value: String, symbol: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(title, systemImage: symbol)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .labelStyle(.titleAndIcon)
+
+            Text(value)
+                .font(.title3.bold())
+                .tracking(-0.2)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Maximum Capacity & Electrical Specs
+
+    private func healthAndElectricalBand(_ s: BatteryStatus) -> some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            HStack {
+                Label("Maximum capacity", systemImage: "heart.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "%.1f%%", s.healthPct))
+                    .font(.subheadline.bold())
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                Text("(\(s.maxCapacityMah) / \(s.designCapacityMah) mAh)")
+                    .font(.footnote)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Label("Cycle count", systemImage: "arrow.2.squarepath")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(s.cycleCount)")
+                    .font(.subheadline.bold())
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+            }
+
+            HStack {
+                Label("Temperature", systemImage: "thermometer.medium")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(s.tempC.map { String(format: "%.1f °C", $0) } ?? "n/a")
+                    .font(.subheadline.bold())
+                    .monospacedDigit()
+                    .foregroundStyle(s.heatPaused ? BatteryPalette.heatOrange : .primary)
+                Text(String(format: "· %.2f V", s.voltageV))
+                    .font(.footnote)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            if !s.adapterName.trimmingCharacters(in: .whitespaces).isEmpty {
+                HStack {
+                    Label("Power adapter", systemImage: "cable.connector")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(adapterSummary(s))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+    }
+
+    // MARK: - Actions (Single Primary Commit + Secondary Controls)
+
+    private func actionBand(_ s: BatteryStatus) -> some View {
+        let canControl = s.daemonRunning && !vm.isBusy
+
+        return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            if s.mode == "calibration" {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        s.calibrationStep ?? "Calibration active",
+                        systemImage: "arrow.trianglehead.2.clockwise.rotate.90"
+                    )
+                    .font(.subheadline.bold())
+                    .foregroundStyle(BatteryPalette.dischargeAmber)
+
+                    if let rem = s.calibrationHoldRemainingSecs, rem > 0 {
+                        Text("\(Int(ceil(Double(rem) / 60.0))) min remaining in balance hold")
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.bottom, 4)
+
+                Button("Stop calibration", systemImage: "stop.fill") {
+                    vm.runCommand("calibrate stop")
+                }
+                .buttonStyle(CraftPrimaryButtonStyle(accent: BatteryPalette.heatOrange))
+                .disabled(!canControl)
+            } else {
+                // Single primary CTA: flip between normal cap and 100% top-up
+                if s.mode == "topup" {
+                    Button("Return to \(s.limit)% limit", systemImage: "checkmark.shield.fill") {
+                        vm.runCommand("topup cancel")
+                    }
+                    .buttonStyle(CraftPrimaryButtonStyle())
+                    .disabled(!canControl)
+                } else {
+                    Button("Top up to 100%", systemImage: "bolt.fill") {
+                        vm.runCommand("topup")
+                    }
+                    .buttonStyle(CraftPrimaryButtonStyle())
+                    .disabled(!canControl)
+                }
+
+                HStack(spacing: AppleMetrics.spacingXS) {
+                    if s.mode == "discharge" {
+                        Button("Stop discharge", systemImage: "pause.circle") {
+                            vm.runCommand("discharge stop")
+                        }
+                        .buttonStyle(CraftSecondaryButtonStyle(active: true))
+                        .disabled(!canControl)
+                    } else {
+                        Button("Discharge to \(s.limit)%", systemImage: "arrow.down.circle") {
+                            vm.runCommand("discharge \(s.limit)")
+                        }
+                        .buttonStyle(CraftSecondaryButtonStyle())
+                        .disabled(!canControl || !s.acPhysicallyConnected || s.socPct <= s.limit)
+                    }
+
+                    Button("Calibrate…", systemImage: "gauge.with.dots.needle.67percent") {
+                        showCalibrationConfirm = true
+                    }
+                    .buttonStyle(CraftSecondaryButtonStyle())
+                    .disabled(!canControl || !s.acPhysicallyConnected)
+                }
+            }
+
+            if let feedback = vm.feedbackMessage {
+                Text(feedback)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    // MARK: - Collapsible Limit & Protection Controls
+
+    private func controlsDisclosure(_ s: BatteryStatus) -> some View {
+        VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+            Button {
+                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
+                    showControls.toggle()
+                }
+            } label: {
+                HStack {
+                    Label("Limit & protections", systemImage: "slider.horizontal.3")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: showControls ? "chevron.up" : "chevron.down")
+                        .font(.footnote.bold())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: AppleMetrics.minTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showControls {
+                VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
+                    // Quick limit presets
+                    HStack(spacing: AppleMetrics.spacingXS) {
+                        ForEach([60, 70, 80, 90], id: \.self) { pct in
+                            Button("\(pct)%") {
+                                vm.runCommand("limit \(pct)")
+                            }
+                            .buttonStyle(CraftSecondaryButtonStyle(active: s.limit == pct && s.mode == "normal"))
+                            .disabled(!s.daemonRunning || vm.isBusy)
+                        }
+                    }
+
+                    toggleRow(
+                        title: "Auto-discharge above limit",
+                        isOn: s.autoDischarge,
+                        enabled: s.daemonRunning && !vm.isBusy
+                    ) { next in
+                        vm.runCommand(next ? "discharge auto on" : "discharge auto off")
+                    }
+
+                    toggleRow(
+                        title: "Sailing mode (\(s.sailingLower)–\(s.limit)%)",
+                        isOn: s.sailingEnabled,
+                        enabled: s.daemonRunning && !vm.isBusy
+                    ) { next in
+                        vm.runCommand(next ? "sailing on" : "sailing off")
+                    }
+
+                    toggleRow(
+                        title: String(format: "Heat protection (%.0f °C)", s.maxTempC),
+                        isOn: s.heatProtectionEnabled,
+                        enabled: s.daemonRunning && !vm.isBusy
+                    ) { next in
+                        vm.runCommand(next ? "heat on" : "heat off")
+                    }
+                }
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func toggleRow(
+        title: String,
+        isOn: Bool,
+        enabled: Bool,
+        onChange: @escaping (Bool) -> Void
+    ) -> some View {
+        Toggle(
+            title,
+            isOn: Binding(
+                get: { isOn },
+                set: { onChange($0) }
+            )
+        )
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .font(.subheadline)
+        .disabled(!enabled)
+    }
+
+    // MARK: - Footer
+
+    private func footerRow(_ s: BatteryStatus) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(s.daemonRunning ? BatteryPalette.chargeGreen : BatteryPalette.dischargeAmber)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+
+            Text(
+                s.daemonRunning
+                    ? (s.dryRun
+                        ? "battd dry-run · \(s.smcChargeMode)"
+                        : "battd active · \(s.smcChargeMode)")
+                    : "Read-only preview — run sudo install.sh"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Spacer()
+
+            Text("Esc closes")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(BatteryPalette.hairline)
+            .frame(height: 1)
+    }
+
+    private var verticalHairline: some View {
+        Rectangle()
+            .fill(BatteryPalette.hairline)
+            .frame(width: 1, height: 34)
+    }
+
+    private func stateTint(_ s: BatteryStatus) -> Color {
+        if s.heatPaused {
+            return BatteryPalette.heatOrange
+        }
+        if s.mode == "calibration" || s.smcAdapterEnabled == false {
+            return BatteryPalette.dischargeAmber
+        }
+        if s.isCharging || s.acPhysicallyConnected {
+            return BatteryPalette.chargeGreen
+        }
+        return s.socPct <= 20 ? BatteryPalette.heatOrange : .primary
+    }
+
+    private func batteryFlowTint(_ watts: Double?) -> Color {
+        guard let w = watts else { return .secondary }
+        if w > 0.1 { return BatteryPalette.chargeGreen }
+        if w < -0.1 { return BatteryPalette.dischargeAmber }
+        return .secondary
+    }
+
+    private func modeSubtitle(_ s: BatteryStatus) -> String {
+        switch s.mode {
+        case "topup":
+            return "Top up to 100% · resets on unplug"
+        case "discharge":
+            return "Discharging toward \(s.dischargeTarget ?? s.limit)%"
+        case "calibration":
+            return s.calibrationStep ?? "Calibrating battery"
+        default:
+            if s.sailingEnabled {
+                return "Limit \(s.limit)% · sailing \(s.sailingLower)–\(s.limit)%"
+            }
+            return "Charge limit \(s.limit)%"
+        }
+    }
+
+    private func adapterSummary(_ s: BatteryStatus) -> String {
+        let clean = s.adapterName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rated = s.adapterRatedWatts {
+            return "\(clean) (\(rated)W)"
+        }
+        return clean
+    }
+
+    private func formatWatts(_ w: Double?) -> String {
+        guard let w else { return "n/a" }
+        return String(format: "%.1f W", w)
+    }
+
+    private func formatSignedWatts(_ w: Double?) -> String {
+        guard let w else { return "n/a" }
+        if abs(w) < 0.05 { return "0.0 W" }
+        return String(format: "%+.1f W", w)
+    }
+}

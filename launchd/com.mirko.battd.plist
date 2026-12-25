@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mirko.battd</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/battd</string>
+        <string>--socket</string>
+        <string>/var/run/battd.sock</string>
+        <string>--config</string>
+        <string>/Library/Application Support/battd/config.conf</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MallocNanoZone</key>
+        <string>0</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/battd.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/var/log/battd.log</string>
+</dict>
+</plist>

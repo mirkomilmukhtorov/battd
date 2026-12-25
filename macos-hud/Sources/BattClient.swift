@@ -1,0 +1,349 @@
+import Darwin
+import Foundation
+
+struct BatteryStatus: Codable, Sendable, Equatable {
+    let daemonRunning: Bool
+    let dryRun: Bool
+    let socPct: Int
+    let rawCapacityMah: Int
+    let maxCapacityMah: Int
+    let designCapacityMah: Int
+    let healthPct: Double
+    let cycleCount: Int
+    let isCharging: Bool
+    let fullyCharged: Bool
+    let externalConnected: Bool
+    let acPhysicallyConnected: Bool
+    let voltageV: Double
+    let amperageA: Double
+    let tempC: Double?
+    let systemWatts: Double?
+    let adapterWatts: Double?
+    let batteryWatts: Double?
+    let adapterRatedWatts: Int?
+    let adapterName: String
+    let smcChargingEnabled: Bool?
+    let smcAdapterEnabled: Bool?
+    let smcChargeMode: String
+    let smcMagsafeLed: String
+    let mode: String
+    let limit: Int
+    let sailingEnabled: Bool
+    let sailingLower: Int
+    let autoDischarge: Bool
+    let heatProtectionEnabled: Bool
+    let maxTempC: Double
+    let heatPaused: Bool
+    let sailingHolding: Bool
+    let dischargeTarget: Int?
+    let calibrationPhase: String?
+    let calibrationStep: String?
+    let calibrationHoldRemainingSecs: Int?
+    let reason: String
+
+    enum CodingKeys: String, CodingKey {
+        case daemonRunning = "daemon_running"
+        case dryRun = "dry_run"
+        case socPct = "soc_pct"
+        case rawCapacityMah = "raw_capacity_mah"
+        case maxCapacityMah = "max_capacity_mah"
+        case designCapacityMah = "design_capacity_mah"
+        case healthPct = "health_pct"
+        case cycleCount = "cycle_count"
+        case isCharging = "is_charging"
+        case fullyCharged = "fully_charged"
+        case externalConnected = "external_connected"
+        case acPhysicallyConnected = "ac_physically_connected"
+        case voltageV = "voltage_v"
+        case amperageA = "amperage_a"
+        case tempC = "temp_c"
+        case systemWatts = "system_watts"
+        case adapterWatts = "adapter_watts"
+        case batteryWatts = "battery_watts"
+        case adapterRatedWatts = "adapter_rated_watts"
+        case adapterName = "adapter_name"
+        case smcChargingEnabled = "smc_charging_enabled"
+        case smcAdapterEnabled = "smc_adapter_enabled"
+        case smcChargeMode = "smc_charge_mode"
+        case smcMagsafeLed = "smc_magsafe_led"
+        case mode
+        case limit
+        case sailingEnabled = "sailing_enabled"
+        case sailingLower = "sailing_lower"
+        case autoDischarge = "auto_discharge"
+        case heatProtectionEnabled = "heat_protection_enabled"
+        case maxTempC = "max_temp_c"
+        case heatPaused = "heat_paused"
+        case sailingHolding = "sailing_holding"
+        case dischargeTarget = "discharge_target"
+        case calibrationPhase = "calibration_phase"
+        case calibrationStep = "calibration_step"
+        case calibrationHoldRemainingSecs = "calibration_hold_remaining_secs"
+        case reason
+    }
+
+    var stateLabel: String {
+        if heatPaused {
+            return "Heat protection"
+        }
+        if isCharging {
+            return "Charging"
+        }
+        if !acPhysicallyConnected {
+            return "On battery"
+        }
+        if smcAdapterEnabled == false {
+            return "Discharging on AC"
+        }
+        if fullyCharged {
+            return "Fully charged"
+        }
+        if sailingHolding {
+            return "Holding on AC"
+        }
+        return "Connected to AC"
+    }
+
+    var stateSymbol: String {
+        if heatPaused {
+            return "thermometer.high"
+        }
+        if mode == "calibration" {
+            return "arrow.trianglehead.2.clockwise.rotate.90"
+        }
+        if isCharging {
+            return "bolt.fill"
+        }
+        if !acPhysicallyConnected {
+            return socPct <= 20 ? "battery.25percent" : "battery.75percent"
+        }
+        if smcAdapterEnabled == false {
+            return "arrow.down.circle.fill"
+        }
+        return "powerplug.fill"
+    }
+}
+
+enum BattClientError: LocalizedError {
+    case daemonUnavailable(String)
+    case commandFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .daemonUnavailable(let msg): return msg
+        case .commandFailed(let msg): return msg
+        }
+    }
+}
+
+/// Zero-dependency POSIX AF_UNIX client for battd, with read-only CLI fallback when daemon is stopped.
+struct BattClient: Sendable {
+    let socketPath: String
+    let fallbackCliPaths: [String]
+
+    init(socketPath: String = "/var/run/battd.sock") {
+        self.socketPath = socketPath
+        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent().path
+        self.fallbackCliPaths = [
+            "/usr/local/bin/batt",
+            "/opt/homebrew/bin/batt",
+            bundleDir + "/../../target/release/batt",
+            bundleDir + "/../target/release/batt",
+        ]
+    }
+
+    func sendRaw(_ command: String) throws -> String {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw BattClientError.daemonUnavailable("Unable to create Unix socket.")
+        }
+        defer { Darwin.close(fd) }
+
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxLen else {
+            throw BattClientError.daemonUnavailable("Socket path too long.")
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dst in
+                for i in 0..<pathBytes.count {
+                    dst[i] = pathBytes[i]
+                }
+                dst[pathBytes.count] = 0
+            }
+        }
+
+        let connectResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connectResult == 0 else {
+            throw BattClientError.daemonUnavailable("battd daemon is not running.")
+        }
+
+        let payload = Array((command + "\n").utf8)
+        let written = payload.withUnsafeBytes { buf in
+            Darwin.write(fd, buf.baseAddress, buf.count)
+        }
+        guard written == payload.count else {
+            throw BattClientError.commandFailed("Failed sending command to battd.")
+        }
+
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                response.append(buffer, count: n)
+            } else {
+                break
+            }
+        }
+
+        guard let text = String(data: response, encoding: .utf8), !text.isEmpty else {
+            throw BattClientError.commandFailed("Empty response from battd.")
+        }
+        return text
+    }
+
+    func fetchStatus() throws -> BatteryStatus {
+        if let resp = try? sendRaw("status"), resp.hasPrefix("OK ") {
+            let json = String(resp.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = json.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(BatteryStatus.self, from: data)
+            {
+                return decoded
+            }
+        }
+        return try fetchReadOnlyFallback()
+    }
+
+    func sendCommand(_ command: String) throws -> String {
+        let resp = try sendRaw(command).trimmingCharacters(in: .whitespacesAndNewlines)
+        if resp.hasPrefix("OK") {
+            return resp.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        }
+        if resp.hasPrefix("ERR ") {
+            throw BattClientError.commandFailed(String(resp.dropFirst(4)))
+        }
+        return resp
+    }
+
+    private func fetchReadOnlyFallback() throws -> BatteryStatus {
+        for path in fallbackCliPaths where FileManager.default.isExecutableFile(atPath: path) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: path)
+            proc.arguments = ["--socket", socketPath, "status", "--json"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0,
+               let decoded = try? JSONDecoder().decode(BatteryStatus.self, from: data)
+            {
+                return decoded
+            }
+        }
+        throw BattClientError.daemonUnavailable("battd is not running and batt CLI was not found.")
+    }
+}
+
+@MainActor
+final class BatteryViewModel: ObservableObject {
+    @Published private(set) var status: BatteryStatus?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var feedbackMessage: String?
+    @Published private(set) var isBusy: Bool = false
+    @Published private(set) var commandSuccessTick: Int = 0
+    @Published var isPinned: Bool = false
+
+    private let client: BattClient
+    private var pollTask: Task<Void, Never>?
+
+    init(socketPath: String) {
+        self.client = BattClient(socketPath: socketPath)
+    }
+
+    func startPolling() {
+        stopPolling()
+        let client = self.client
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let result = await Task.detached(priority: .userInitiated) {
+                    Result { try client.fetchStatus() }
+                }.value
+                guard let self, !Task.isCancelled else { break }
+                switch result {
+                case .success(let snapshot):
+                    self.status = snapshot
+                    self.errorMessage = nil
+                case .failure(let err):
+                    self.errorMessage = err.localizedDescription
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    func refreshNow() {
+        let client = self.client
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try client.fetchStatus() }
+            }.value
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                self.status = snapshot
+                self.errorMessage = nil
+            case .failure(let err):
+                self.errorMessage = err.localizedDescription
+            }
+        }
+    }
+
+    func runCommand(_ command: String) {
+        guard !isBusy else { return }
+        isBusy = true
+        feedbackMessage = nil
+        let client = self.client
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                do {
+                    let msg = try client.sendCommand(command)
+                    let updated = try? client.fetchStatus()
+                    return Result<(String, BatteryStatus?), Error>.success((msg, updated))
+                } catch {
+                    return Result<(String, BatteryStatus?), Error>.failure(error)
+                }
+            }.value
+            guard let self else { return }
+            self.isBusy = false
+            switch outcome {
+            case .success(let (msg, updated)):
+                if let updated {
+                    self.status = updated
+                }
+                self.errorMessage = nil
+                self.feedbackMessage = msg.isEmpty ? nil : msg
+                self.commandSuccessTick += 1
+            case .failure(let err):
+                self.feedbackMessage = err.localizedDescription
+            }
+        }
+    }
+}

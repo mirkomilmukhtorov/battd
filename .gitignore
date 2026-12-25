@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# macOS HUD build artifacts
+/macos-hud/build
+
+# macOS / runtime files
+.DS_Store
+*.log
+*.sock
+*.tmp
