@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
 
         let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = [.preferredContentSize]
         let win = FloatingHudWindow(
             contentRect: NSRect(x: 0, y: 0, width: 348, height: 420),
             styleMask: [.borderless, .fullSizeContentView],

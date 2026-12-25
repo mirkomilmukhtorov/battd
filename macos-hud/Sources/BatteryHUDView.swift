@@ -1,12 +1,22 @@
 import SwiftUI
 
+private enum HudSection: Equatable {
+    case controls
+    case energy
+    case schedules
+}
+
 struct BatteryHUDView: View {
     @ObservedObject var vm: BatteryViewModel
     let onClose: () -> Void
     let onTogglePin: () -> Void
 
-    @State private var showControls = false
+    @State private var expandedSection: HudSection? = nil
+    @State private var draftLimit: Double = 80
+    @State private var customLimitText: String = "80"
+    @State private var isDraggingLimit: Bool = false
     @State private var showCalibrationConfirm = false
+    @Namespace private var presetNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -73,6 +83,41 @@ struct BatteryHUDView: View {
             )
         }
         .sensoryFeedback(.success, trigger: vm.commandSuccessTick)
+        .onChange(of: vm.status?.limit) { _, newLimit in
+            guard let newLimit, !isDraggingLimit else { return }
+            draftLimit = Double(newLimit)
+            customLimitText = "\(newLimit)"
+        }
+        .onAppear {
+            if let limit = vm.status?.limit {
+                draftLimit = Double(limit)
+                customLimitText = "\(limit)"
+            }
+        }
+    }
+
+    private func toggleSection(_ section: HudSection) {
+        let next: HudSection? = (expandedSection == section) ? nil : section
+        withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
+            expandedSection = next
+        }
+        vm.energyExpanded = (next == .energy)
+        vm.schedulesExpanded = (next == .schedules)
+        if next == .energy {
+            vm.refreshEnergyApps()
+        } else if next == .schedules {
+            vm.refreshSchedules()
+        } else if next == .controls, let limit = vm.status?.limit {
+            draftLimit = Double(limit)
+            customLimitText = "\(limit)"
+        }
+    }
+
+    private func commitCustomLimit(_ raw: Int) {
+        let clamped = min(max(raw, 20), 100)
+        draftLimit = Double(clamped)
+        customLimitText = "\(clamped)"
+        vm.runCommand("limit \(clamped)")
     }
 
     // MARK: - Header
@@ -384,29 +429,118 @@ struct BatteryHUDView: View {
 
     private func controlsDisclosure(_ s: BatteryStatus) -> some View {
         let canControl = s.daemonRunning && !vm.isBusy
+        let isOpen = expandedSection == .controls
+        let shownLimit = isDraggingLimit ? Int(draftLimit.rounded()) : s.limit
+
         return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
             disclosureHeader(
                 title: "Limit, Low Power & protections",
                 symbol: "slider.horizontal.3",
-                badge: s.lowPowerMode == true ? "LPM" : nil,
-                isExpanded: showControls
+                badge: s.lowPowerMode == true ? "LPM" : "\(s.limit)%",
+                isExpanded: isOpen
             ) {
-                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
-                    showControls.toggle()
-                }
+                toggleSection(.controls)
             }
 
-            if showControls {
+            if isOpen {
                 VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
-                    HStack(spacing: AppleMetrics.spacingXS) {
-                        ForEach([60, 70, 80, 90], id: \.self) { pct in
-                            Button("\(pct)%") {
-                                vm.runCommand("limit \(pct)")
+                    // Custom charge limit (20%–100%): slider + direct numeric input + 1% stepper
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: AppleMetrics.spacingXS) {
+                            Text("Charge limit")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.primary)
+
+                            Spacer()
+
+                            Button("Decrease limit", systemImage: "minus") {
+                                commitCustomLimit(shownLimit - 1)
                             }
-                            .buttonStyle(CraftSecondaryButtonStyle(active: s.limit == pct && s.mode == "normal"))
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(CraftIconButtonStyle())
+                            .disabled(!canControl || shownLimit <= 20)
+
+                            TextField("80", text: $customLimitText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.subheadline.bold())
+                                .monospacedDigit()
+                                .multilineTextAlignment(.center)
+                                .frame(width: 48)
+                                .disabled(!canControl)
+                                .accessibilityLabel("Custom charge limit percentage")
+                                .onSubmit {
+                                    if let val = Int(customLimitText.trimmingCharacters(in: .whitespaces)) {
+                                        commitCustomLimit(val)
+                                    } else {
+                                        customLimitText = "\(s.limit)"
+                                    }
+                                }
+
+                            Text("%")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+
+                            Button("Increase limit", systemImage: "plus") {
+                                commitCustomLimit(shownLimit + 1)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(CraftIconButtonStyle())
+                            .disabled(!canControl || shownLimit >= 100)
+                        }
+
+                        Slider(
+                            value: $draftLimit,
+                            in: 20...100,
+                            step: 1,
+                            onEditingChanged: { editing in
+                                isDraggingLimit = editing
+                                let rounded = Int(draftLimit.rounded())
+                                customLimitText = "\(rounded)"
+                                if !editing && rounded != s.limit {
+                                    commitCustomLimit(rounded)
+                                }
+                            }
+                        )
+                        .tint(BatteryPalette.actionAccent)
+                        .disabled(!canControl)
+                        .accessibilityLabel("Charge limit slider")
+                    }
+
+                    // Quick presets with sliding matchedGeometryEffect thumb
+                    HStack(spacing: 4) {
+                        ForEach([60, 70, 80, 90], id: \.self) { pct in
+                            let isActive = s.limit == pct && s.mode == "normal"
+                            Button {
+                                commitCustomLimit(pct)
+                            } label: {
+                                Text("\(pct)%")
+                                    .font(.subheadline.bold())
+                                    .monospacedDigit()
+                                    .frame(maxWidth: .infinity, minHeight: AppleMetrics.minTarget)
+                                    .foregroundStyle(isActive ? BatteryPalette.chargeGreen : .primary)
+                                    .background {
+                                        if isActive {
+                                            RoundedRectangle(cornerRadius: AppleMetrics.radiusControl, style: .continuous)
+                                                .fill(BatteryPalette.chargeGreen.opacity(0.14))
+                                                .overlay {
+                                                    RoundedRectangle(cornerRadius: AppleMetrics.radiusControl, style: .continuous)
+                                                        .strokeBorder(BatteryPalette.chargeGreen.opacity(0.35), lineWidth: 1)
+                                                }
+                                                .matchedGeometryEffect(id: "limitPresetThumb", in: presetNamespace)
+                                        }
+                                    }
+                                    .contentShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusControl, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                             .disabled(!canControl)
                         }
                     }
+                    .padding(3)
+                    .background(BatteryPalette.trackFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .animation(
+                        AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
+                        value: s.limit
+                    )
 
                     toggleRow(
                         title: "Low Power Mode",
@@ -457,28 +591,24 @@ struct BatteryHUDView: View {
                     }
                 }
                 .padding(.bottom, AppleMetrics.spacingSM)
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
             }
         }
     }
 
     private func energyAppsDisclosure() -> some View {
-        VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
+        let isOpen = expandedSection == .energy
+        return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
             disclosureHeader(
                 title: "Apps using significant energy",
                 symbol: "flame",
-                badge: vm.energyExpanded && !vm.topEnergyApps.isEmpty ? "\(vm.topEnergyApps.count)" : nil,
-                isExpanded: vm.energyExpanded
+                badge: isOpen && !vm.topEnergyApps.isEmpty ? "\(vm.topEnergyApps.count)" : nil,
+                isExpanded: isOpen
             ) {
-                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
-                    vm.energyExpanded.toggle()
-                }
-                if vm.energyExpanded {
-                    vm.refreshEnergyApps()
-                }
+                toggleSection(.energy)
             }
 
-            if vm.energyExpanded {
+            if isOpen {
                 VStack(alignment: .leading, spacing: 6) {
                     if vm.topEnergyApps.isEmpty {
                         Text("No high-energy apps detected.")
@@ -507,7 +637,7 @@ struct BatteryHUDView: View {
                     }
                 }
                 .padding(.bottom, AppleMetrics.spacingSM)
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
             }
         }
     }
@@ -515,22 +645,18 @@ struct BatteryHUDView: View {
     private func schedulesDisclosure(_ s: BatteryStatus) -> some View {
         let canControl = s.daemonRunning && !vm.isBusy
         let count = s.schedulesCount ?? vm.schedules.count
+        let isOpen = expandedSection == .schedules
         return VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
             disclosureHeader(
                 title: "Schedules",
                 symbol: "calendar.badge.clock",
                 badge: count > 0 ? "\(count)" : nil,
-                isExpanded: vm.schedulesExpanded
+                isExpanded: isOpen
             ) {
-                withAnimation(AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)) {
-                    vm.schedulesExpanded.toggle()
-                }
-                if vm.schedulesExpanded {
-                    vm.refreshSchedules()
-                }
+                toggleSection(.schedules)
             }
 
-            if vm.schedulesExpanded {
+            if isOpen {
                 VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
                     if vm.schedules.isEmpty {
                         Text("No schedules configured yet.")
@@ -574,7 +700,7 @@ struct BatteryHUDView: View {
                     }
                 }
                 .padding(.bottom, AppleMetrics.spacingSM)
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
             }
         }
     }
