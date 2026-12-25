@@ -1,6 +1,7 @@
+import AppKit
 import SwiftUI
 
-private enum HudSection: Equatable {
+private enum HudSection: Hashable {
     case controls
     case energy
     case schedules
@@ -20,21 +21,36 @@ struct BatteryHUDView: View {
     @State private var sliderDetentBucket: Int = 16
     @State private var showCalibrationConfirm = false
     @State private var appeared = false
+    @State private var scrollContentHeight: CGFloat = 380
     @Namespace private var presetNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    var body: some View {
-        ZStack {
-            // Main HUD shell with xmum-attendance backdrop recess (`scale 0.982`) on modal open
-            ZStack {
-                if reduceTransparency {
-                    BatteryPalette.surfaceSolid
-                } else {
-                    NativeHudBackground(reduceTransparency: false)
-                }
+    private var maxScrollAreaHeight: CGFloat {
+        let visibleH = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
+        let maxWindowH = min(720, max(480, floor(visibleH - 80)))
+        return max(320, maxWindowH - 110)
+    }
 
-                VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
+    var body: some View {
+        let popAnim = AppleMotion.resolve(
+            Animation.timingCurve(0.33, 1, 0.68, 1, duration: 0.18),
+            reduceMotion: reduceMotion
+        )
+        let drawerAnim = AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion)
+        let stdAnim = AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)
+
+        ZStack {
+            // Static rounded backing layer (flush with NSVisualEffectView mask so corners stay razor-clean)
+            if reduceTransparency {
+                BatteryPalette.surfaceSolid
+            } else {
+                NativeHudBackground(reduceTransparency: false)
+            }
+
+            // Main HUD shell with xmum-attendance backdrop recess (`scale 0.982`) on modal open
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
                     headerRow
 
                     if updater.phase.isVisible {
@@ -48,42 +64,92 @@ struct BatteryHUDView: View {
                             .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
                         )
                     }
+                }
+                .padding(.horizontal, AppleMetrics.spacingLG)
+                .padding(.top, AppleMetrics.spacingLG)
+                .padding(.bottom, AppleMetrics.spacingSM)
 
-                    if let s = vm.status {
-                        heroChargeBand(s)
-                        hairline
-                        powerFlowBand(s)
-                        hairline
-                        healthAndElectricalBand(s)
-                        hairline
-                        actionBand(s)
-                        disclosuresBand(s)
-                        footerRow(s)
-                    } else if let err = vm.errorMessage {
-                        ContentUnavailableView(
-                            "Battery telemetry unavailable",
-                            systemImage: "battery.0percent",
-                            description: Text(err)
-                        )
-                        .frame(maxWidth: .infinity, minHeight: 180)
-                    } else {
-                        HStack(spacing: AppleMetrics.spacingSM) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Reading battery telemetry…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
+                            if let s = vm.status {
+                                heroChargeBand(s)
+                                hairline
+                                powerFlowBand(s)
+                                hairline
+                                healthAndElectricalBand(s)
+                                hairline
+                                actionBand(s)
+                                disclosuresBand(s)
+                            } else if let err = vm.errorMessage {
+                                ContentUnavailableView(
+                                    "Battery telemetry unavailable",
+                                    systemImage: "battery.0percent",
+                                    description: Text(err)
+                                )
+                                .frame(maxWidth: .infinity, minHeight: 180)
+                            } else {
+                                HStack(spacing: AppleMetrics.spacingSM) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Reading battery telemetry…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 160)
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 160)
+                        .padding(.horizontal, AppleMetrics.spacingLG)
+                        .padding(.vertical, 2)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            ceil(proxy.size.height)
+                        } action: { newHeight in
+                            if newHeight > 40 {
+                                scrollContentHeight = newHeight
+                            }
+                        }
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: min(max(scrollContentHeight, 180), maxScrollAreaHeight))
+                    .overlay(alignment: .bottom) {
+                        if scrollContentHeight > maxScrollAreaHeight + 4 {
+                            LinearGradient(
+                                colors: [Color.clear, Color.black.opacity(0.14)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 18)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .onChange(of: expandedSection) { _, newSection in
+                        guard let newSection else { return }
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(70))
+                            withAnimation(stdAnim) {
+                                scrollProxy.scrollTo(newSection, anchor: .top)
+                            }
+                        }
                     }
                 }
-                .padding(AppleMetrics.spacingLG)
+
+                if let s = vm.status {
+                    hairline
+                        .padding(.horizontal, AppleMetrics.spacingLG)
+                        .padding(.top, AppleMetrics.spacingXS)
+
+                    footerRow(s)
+                        .padding(.horizontal, AppleMetrics.spacingLG)
+                        .padding(.top, AppleMetrics.spacingXS)
+                        .padding(.bottom, AppleMetrics.spacingMD)
+                }
             }
             .scaleEffect(showCalibrationConfirm && !reduceMotion ? 0.982 : 1.0)
-            .animation(
-                AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
-                value: showCalibrationConfirm
-            )
+            .scaleEffect(appeared || reduceMotion ? 1.0 : 0.975, anchor: .center)
+            .opacity(appeared || reduceMotion ? 1.0 : 0.0)
+            .animation(popAnim, value: appeared)
+            .animation(drawerAnim, value: showCalibrationConfirm)
 
             // Self-drawing checkmark / error-shake floating toast pill
             if let toast = vm.toastMessage {
@@ -109,25 +175,9 @@ struct BatteryHUDView: View {
             RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous)
                 .strokeBorder(BatteryPalette.hairline, lineWidth: 1)
         }
-        // Anchored pop-in from top edge when opening from menu bar / Spotlight
-        .scaleEffect(appeared || reduceMotion ? 1.0 : 0.96, anchor: .top)
-        .opacity(appeared || reduceMotion ? 1.0 : 0.0)
-        .animation(
-            AppleMotion.resolve(.timingCurve(0.33, 1, 0.68, 1, duration: 0.18), reduceMotion: reduceMotion),
-            value: appeared
-        )
-        .animation(
-            AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
-            value: vm.toastMessage
-        )
-        .animation(
-            AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
-            value: showCalibrationConfirm
-        )
-        .animation(
-            AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
-            value: updater.phase.isVisible
-        )
+        .animation(stdAnim, value: vm.toastMessage)
+        .animation(drawerAnim, value: showCalibrationConfirm)
+        .animation(drawerAnim, value: updater.phase.isVisible)
         .sensoryFeedback(.success, trigger: vm.commandSuccessTick)
         .sensoryFeedback(.selection, trigger: sliderDetentBucket)
         .onChange(of: vm.status?.limit) { _, newLimit in
@@ -138,9 +188,7 @@ struct BatteryHUDView: View {
         .onChange(of: vm.isWindowVisible) { _, visible in
             if visible {
                 appeared = false
-                withAnimation(
-                    AppleMotion.resolve(.timingCurve(0.33, 1, 0.68, 1, duration: 0.18), reduceMotion: reduceMotion)
-                ) {
+                withAnimation(popAnim) {
                     appeared = true
                 }
             } else {
@@ -536,10 +584,13 @@ struct BatteryHUDView: View {
     private func disclosuresBand(_ s: BatteryStatus) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             controlsDisclosure(s)
+                .id(HudSection.controls)
             hairline
             energyAppsDisclosure()
+                .id(HudSection.energy)
             hairline
             schedulesDisclosure(s)
+                .id(HudSection.schedules)
         }
     }
 
@@ -559,7 +610,7 @@ struct BatteryHUDView: View {
             }
 
             if isOpen {
-                VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
+                VStack(alignment: .leading, spacing: AppleMetrics.spacingXS) {
                     // Custom charge limit (20%–100%): slider + direct numeric input + 1% stepper
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: AppleMetrics.spacingXS) {
@@ -667,60 +718,62 @@ struct BatteryHUDView: View {
                         value: s.limit
                     )
 
-                    toggleRow(
-                        title: "Pin animated icon to menu bar",
-                        isOn: vm.pinToMenuBar,
-                        enabled: true
-                    ) { next in
-                        onSetPinToMenuBar(next)
-                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        toggleRow(
+                            title: "Pin animated icon to menu bar",
+                            isOn: vm.pinToMenuBar,
+                            enabled: true
+                        ) { next in
+                            onSetPinToMenuBar(next)
+                        }
 
-                    toggleRow(
-                        title: "Low Power Mode",
-                        isOn: s.lowPowerMode ?? false,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "lowpower on" : "lowpower off")
-                    }
+                        toggleRow(
+                            title: "Low Power Mode",
+                            isOn: s.lowPowerMode ?? false,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "lowpower on" : "lowpower off")
+                        }
 
-                    toggleRow(
-                        title: "Auto-discharge above limit",
-                        isOn: s.autoDischarge,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "discharge auto on" : "discharge auto off")
-                    }
+                        toggleRow(
+                            title: "Auto-discharge above limit",
+                            isOn: s.autoDischarge,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "discharge auto on" : "discharge auto off")
+                        }
 
-                    toggleRow(
-                        title: "Sailing mode (\(s.sailingLower)–\(s.limit)%)",
-                        isOn: s.sailingEnabled,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "sailing on" : "sailing off")
-                    }
+                        toggleRow(
+                            title: "Sailing mode (\(s.sailingLower)–\(s.limit)%)",
+                            isOn: s.sailingEnabled,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "sailing on" : "sailing off")
+                        }
 
-                    toggleRow(
-                        title: String(format: "Heat protection (%.0f °C)", s.maxTempC),
-                        isOn: s.heatProtectionEnabled,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "heat on" : "heat off")
-                    }
+                        toggleRow(
+                            title: String(format: "Heat protection (%.0f °C)", s.maxTempC),
+                            isOn: s.heatProtectionEnabled,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "heat on" : "heat off")
+                        }
 
-                    toggleRow(
-                        title: "Allow clamshell discharge",
-                        isOn: s.allowDischargeInClamshell ?? true,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "clamshell on" : "clamshell off")
-                    }
+                        toggleRow(
+                            title: "Allow clamshell discharge",
+                            isOn: s.allowDischargeInClamshell ?? true,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "clamshell on" : "clamshell off")
+                        }
 
-                    toggleRow(
-                        title: "Keep awake during calibration",
-                        isOn: s.preventSleepDuringCalibration ?? true,
-                        enabled: canControl
-                    ) { next in
-                        vm.runCommand(next ? "preventsleep on" : "preventsleep off")
+                        toggleRow(
+                            title: "Keep awake during calibration",
+                            isOn: s.preventSleepDuringCalibration ?? true,
+                            enabled: canControl
+                        ) { next in
+                            vm.runCommand(next ? "preventsleep on" : "preventsleep off")
+                        }
                     }
                 }
                 .padding(.bottom, AppleMetrics.spacingSM)

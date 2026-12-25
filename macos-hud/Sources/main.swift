@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let updater = UpdateManager()
     private let menuBar = MenuBarController()
     private var keyMonitor: Any?
+    private var anchoredTopY: CGFloat?
+    private var isAdjustingFrame = false
 
     init(socketPath: String) {
         self.vm = BatteryViewModel(socketPath: socketPath)
@@ -39,9 +41,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = [.preferredContentSize]
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.view.layer?.cornerRadius = AppleMetrics.radiusPanel
+        hosting.view.layer?.masksToBounds = true
+
         let win = FloatingHudWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 356, height: 460),
-            styleMask: [.borderless, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 356, height: 500),
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -56,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.onEscape = { [weak self] in self?.handleCloseWindow() }
 
         self.window = win
-        positionWindowNearTopRight(win, hosting: hosting)
+        positionWindowCentered(win, hosting: hosting)
 
         // Wire MenuBarController callbacks & live status updates
         menuBar.onToggleWindow = { [weak self] in self?.toggleWindowFromMenuBar() }
@@ -144,21 +151,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func positionWindowNearTopRight(_ win: NSWindow, hosting: NSHostingController<BatteryHUDView>) {
+    func windowDidMove(_ notification: Notification) {
+        guard !isAdjustingFrame, let win = window else { return }
+        anchoredTopY = win.frame.maxY
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard !isAdjustingFrame, let win = window else { return }
+        clampWindowFrameToScreen(win, preserveTopY: true)
+    }
+
+    private func positionWindowCentered(_ win: NSWindow, hosting: NSHostingController<BatteryHUDView>) {
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
-            let size = hosting.sizeThatFits(in: NSSize(width: 356, height: 680))
-            let x: CGFloat
-            if let btnRect = menuBar.buttonScreenFrame {
-                x = min(max(visible.minX + 12, btnRect.midX - size.width / 2), visible.maxX - size.width - 12)
-            } else {
-                x = visible.maxX - size.width - 16
-            }
-            let y = visible.maxY - size.height - 12
-            win.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+            let maxHeight = min(720, max(480, visible.height - 80))
+            let fit = hosting.sizeThatFits(in: NSSize(width: 356, height: maxHeight))
+            let width: CGFloat = 356
+            let height = min(fit.height, maxHeight)
+            let x = round(visible.midX - width / 2)
+            let y = round(visible.midY - height / 2)
+            isAdjustingFrame = true
+            win.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+            isAdjustingFrame = false
+            anchoredTopY = win.frame.maxY
+            win.invalidateShadow()
         } else {
             win.center()
+            anchoredTopY = win.frame.maxY
         }
+    }
+
+    private func clampWindowFrameToScreen(_ win: NSWindow, preserveTopY: Bool) {
+        guard let screen = win.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            win.invalidateShadow()
+            return
+        }
+        let visible = screen.visibleFrame
+        let margin: CGFloat = 16
+        var frame = win.frame
+        let maxHeight = max(360, visible.height - margin * 2)
+        if frame.height > maxHeight {
+            frame.size.height = maxHeight
+        }
+        if preserveTopY, let topY = anchoredTopY {
+            frame.origin.y = topY - frame.height
+        }
+        let minY = visible.minY + margin
+        let maxY = visible.maxY - frame.height - margin
+        if maxY >= minY {
+            frame.origin.y = min(max(frame.origin.y, minY), maxY)
+        } else {
+            frame.origin.y = minY
+        }
+        let minX = visible.minX + margin
+        let maxX = visible.maxX - frame.width - margin
+        if maxX >= minX {
+            frame.origin.x = min(max(frame.origin.x, minX), maxX)
+        }
+        if frame != win.frame {
+            isAdjustingFrame = true
+            win.setFrame(frame, display: true)
+            isAdjustingFrame = false
+        }
+        anchoredTopY = win.frame.maxY
+        win.invalidateShadow()
     }
 
     private func toggleWindowFromMenuBar() {
@@ -172,16 +228,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showWindow() {
         guard let win = window else { return }
-        if let btnRect = menuBar.buttonScreenFrame, let screen = NSScreen.main ?? NSScreen.screens.first {
+        if !win.isVisible, let screen = NSScreen.main ?? NSScreen.screens.first {
             let visible = screen.visibleFrame
             let size = win.frame.size
-            let x = min(max(visible.minX + 12, btnRect.midX - size.width / 2), visible.maxX - size.width - 12)
-            let y = visible.maxY - size.height - 12
+            let x = round(visible.midX - size.width / 2)
+            let y = round(visible.midY - size.height / 2)
+            isAdjustingFrame = true
             win.setFrameOrigin(NSPoint(x: x, y: y))
+            isAdjustingFrame = false
+            anchoredTopY = win.frame.maxY
+            clampWindowFrameToScreen(win, preserveTopY: false)
         }
         vm.isWindowVisible = true
         vm.startPolling()
         win.makeKeyAndOrderFront(nil)
+        win.invalidateShadow()
         NSApp.activate(ignoringOtherApps: true)
     }
 

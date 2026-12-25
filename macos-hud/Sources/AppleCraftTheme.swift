@@ -625,10 +625,35 @@ struct NativeHudBackground: NSViewRepresentable {
         view.material = .popover
         view.blendingMode = .behindWindow
         view.state = reduceTransparency ? .inactive : .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = AppleMetrics.radiusPanel
+        view.layer?.masksToBounds = true
+        view.maskImage = Self.roundedMaskImage(cornerRadius: AppleMetrics.radiusPanel)
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.state = reduceTransparency ? .inactive : .active
+        if nsView.maskImage == nil {
+            nsView.maskImage = Self.roundedMaskImage(cornerRadius: AppleMetrics.radiusPanel)
+        }
+    }
+
+    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edge = cornerRadius * 2 + 2
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(
+            top: cornerRadius,
+            left: cornerRadius,
+            bottom: cornerRadius,
+            right: cornerRadius
+        )
+        image.resizingMode = .stretch
+        return image
     }
 }
