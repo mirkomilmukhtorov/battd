@@ -9,7 +9,8 @@ private enum HudSection: Equatable {
 struct BatteryHUDView: View {
     @ObservedObject var vm: BatteryViewModel
     let onClose: () -> Void
-    let onTogglePin: () -> Void
+    let onTogglePinOnTop: () -> Void
+    let onSetPinToMenuBar: (Bool) -> Void
 
     @State private var expandedSection: HudSection? = nil
     @State private var draftLimit: Double = 80
@@ -22,44 +23,69 @@ struct BatteryHUDView: View {
 
     var body: some View {
         ZStack {
-            if reduceTransparency {
-                BatteryPalette.surfaceSolid
-            } else {
-                NativeHudBackground(reduceTransparency: false)
-            }
-
-            VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
-                headerRow
-
-                if let s = vm.status {
-                    heroChargeBand(s)
-                    hairline
-                    powerFlowBand(s)
-                    hairline
-                    healthAndElectricalBand(s)
-                    hairline
-                    actionBand(s)
-                    disclosuresBand(s)
-                    footerRow(s)
-                } else if let err = vm.errorMessage {
-                    ContentUnavailableView(
-                        "Battery telemetry unavailable",
-                        systemImage: "battery.0percent",
-                        description: Text(err)
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 180)
+            // Main HUD shell with xmum-attendance backdrop recess (`scale 0.982`) on modal open
+            ZStack {
+                if reduceTransparency {
+                    BatteryPalette.surfaceSolid
                 } else {
-                    HStack(spacing: AppleMetrics.spacingSM) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Reading battery telemetry…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 160)
+                    NativeHudBackground(reduceTransparency: false)
                 }
+
+                VStack(alignment: .leading, spacing: AppleMetrics.spacingMD) {
+                    headerRow
+
+                    if let s = vm.status {
+                        heroChargeBand(s)
+                        hairline
+                        powerFlowBand(s)
+                        hairline
+                        healthAndElectricalBand(s)
+                        hairline
+                        actionBand(s)
+                        disclosuresBand(s)
+                        footerRow(s)
+                    } else if let err = vm.errorMessage {
+                        ContentUnavailableView(
+                            "Battery telemetry unavailable",
+                            systemImage: "battery.0percent",
+                            description: Text(err)
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                    } else {
+                        HStack(spacing: AppleMetrics.spacingSM) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Reading battery telemetry…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                    }
+                }
+                .padding(AppleMetrics.spacingLG)
             }
-            .padding(AppleMetrics.spacingLG)
+            .scaleEffect(showCalibrationConfirm && !reduceMotion ? 0.982 : 1.0)
+            .animation(
+                AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
+                value: showCalibrationConfirm
+            )
+
+            // Self-drawing checkmark / error-shake floating toast pill
+            if let toast = vm.toastMessage {
+                VStack {
+                    Spacer()
+                    ToastBannerView(message: toast, isError: vm.toastIsError, id: vm.toastID)
+                        .padding(.bottom, 16)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+
+            // Custom calibration confirmation card (triggers backdrop recess cleanly)
+            if showCalibrationConfirm {
+                calibrationConfirmOverlay
+                    .transition(.opacity)
+            }
         }
         .frame(width: 356)
         .fixedSize(horizontal: true, vertical: true)
@@ -68,20 +94,14 @@ struct BatteryHUDView: View {
             RoundedRectangle(cornerRadius: AppleMetrics.radiusPanel, style: .continuous)
                 .strokeBorder(BatteryPalette.hairline, lineWidth: 1)
         }
-        .confirmationDialog(
-            "Start battery calibration?",
-            isPresented: $showCalibrationConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Start calibration") {
-                vm.runCommand("calibrate start")
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(
-                "Runs a 5-step cycle: charge to 100%, discharge to 15%, recharge to 100%, hold 1 hour, then return to your charge limit. Keep your charger plugged in."
-            )
-        }
+        .animation(
+            AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
+            value: vm.toastMessage
+        )
+        .animation(
+            AppleMotion.resolve(AppleMotion.drawer, reduceMotion: reduceMotion),
+            value: showCalibrationConfirm
+        )
         .sensoryFeedback(.success, trigger: vm.commandSuccessTick)
         .onChange(of: vm.status?.limit) { _, newLimit in
             guard let newLimit, !isDraggingLimit else { return }
@@ -93,6 +113,48 @@ struct BatteryHUDView: View {
                 draftLimit = Double(limit)
                 customLimitText = "\(limit)"
             }
+        }
+    }
+
+    private var calibrationConfirmOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .onTapGesture { showCalibrationConfirm = false }
+
+            VStack(alignment: .leading, spacing: AppleMetrics.spacingSM) {
+                Label("Start battery calibration?", systemImage: "gauge.with.dots.needle.67percent")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+
+                Text(
+                    "Runs a 5-step cycle: charge to 100%, discharge to 15%, recharge to 100%, hold 1 hour, then return to your charge limit. Keep your charger plugged in."
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: AppleMetrics.spacingXS) {
+                    Button("Cancel") {
+                        showCalibrationConfirm = false
+                    }
+                    .buttonStyle(CraftSecondaryButtonStyle())
+
+                    Button("Start calibration") {
+                        showCalibrationConfirm = false
+                        vm.runCommand("calibrate start")
+                    }
+                    .buttonStyle(CraftPrimaryButtonStyle())
+                }
+                .padding(.top, 4)
+            }
+            .padding(AppleMetrics.spacingMD)
+            .background(BatteryPalette.modalSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(BatteryPalette.hairline, lineWidth: 1)
+            }
+            .shadow(color: Color.black.opacity(0.32), radius: 22, x: 0, y: 10)
+            .padding(AppleMetrics.spacingLG)
         }
     }
 
@@ -132,14 +194,24 @@ struct BatteryHUDView: View {
             Spacer()
 
             Button {
-                onTogglePin()
+                onSetPinToMenuBar(!vm.pinToMenuBar)
             } label: {
-                Image(systemName: vm.isPinned ? "pin.fill" : "pin")
+                Image(systemName: vm.pinToMenuBar ? "menubar.dock.rectangle.badge.record" : "menubar.dock.rectangle")
                     .contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(CraftIconButtonStyle(active: vm.isPinned))
-            .accessibilityLabel(vm.isPinned ? "Unpin from top" : "Float window on top")
-            .help(vm.isPinned ? "Disable always-on-top (⌘P)" : "Keep window floating on top (⌘P)")
+            .buttonStyle(CraftIconButtonStyle(active: vm.pinToMenuBar))
+            .accessibilityLabel(vm.pinToMenuBar ? "Unpin from menu bar" : "Pin to menu bar")
+            .help(vm.pinToMenuBar ? "Unpin from menu bar (⌘M)" : "Pin animated battery icon to menu bar (⌘M)")
+
+            Button {
+                onTogglePinOnTop()
+            } label: {
+                Image(systemName: vm.isPinnedOnTop ? "pin.fill" : "pin")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(CraftIconButtonStyle(active: vm.isPinnedOnTop))
+            .accessibilityLabel(vm.isPinnedOnTop ? "Unpin from top" : "Float window on top")
+            .help(vm.isPinnedOnTop ? "Disable always-on-top (⌘P)" : "Keep window floating on top (⌘P)")
 
             Button {
                 onClose()
@@ -147,8 +219,8 @@ struct BatteryHUDView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(CraftIconButtonStyle())
-            .accessibilityLabel("Close Battery")
-            .help("Close and free RAM (Esc)")
+            .accessibilityLabel(vm.pinToMenuBar ? "Hide Battery window" : "Close Battery")
+            .help(vm.pinToMenuBar ? "Hide window (menu bar stays active)" : "Close and free RAM (Esc)")
         }
         .padding(.vertical, -8)
     }
@@ -205,6 +277,10 @@ struct BatteryHUDView: View {
 
                 RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous)
                     .fill(barColor)
+                    .overlay {
+                        ChargingSheenOverlay(active: s.isCharging && vm.isWindowVisible)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: AppleMetrics.radiusTrack, style: .continuous))
                     .frame(width: max(8, socRatio * w))
                     .animation(
                         AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
@@ -404,14 +480,6 @@ struct BatteryHUDView: View {
                     .disabled(!canControl || !s.acPhysicallyConnected)
                 }
             }
-
-            if let feedback = vm.feedbackMessage {
-                Text(feedback)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .padding(.top, 2)
-            }
         }
     }
 
@@ -541,6 +609,14 @@ struct BatteryHUDView: View {
                         AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion),
                         value: s.limit
                     )
+
+                    toggleRow(
+                        title: "Pin animated icon to menu bar",
+                        isOn: vm.pinToMenuBar,
+                        enabled: true
+                    ) { next in
+                        onSetPinToMenuBar(next)
+                    }
 
                     toggleRow(
                         title: "Low Power Mode",
@@ -743,27 +819,24 @@ struct BatteryHUDView: View {
         enabled: Bool,
         onChange: @escaping (Bool) -> Void
     ) -> some View {
-        Toggle(
-            title,
+        CraftToggleSwitch(
+            title: title,
             isOn: Binding(
                 get: { isOn },
                 set: { onChange($0) }
-            )
+            ),
+            isEnabled: enabled
         )
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .font(.subheadline)
-        .disabled(!enabled)
     }
 
     // MARK: - Footer
 
     private func footerRow(_ s: BatteryStatus) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(s.daemonRunning ? BatteryPalette.chargeGreen : BatteryPalette.dischargeAmber)
-                .frame(width: 7, height: 7)
-                .accessibilityHidden(true)
+        HStack(spacing: 4) {
+            StatusBeaconDot(
+                color: s.daemonRunning ? BatteryPalette.chargeGreen : BatteryPalette.dischargeAmber,
+                active: s.daemonRunning && vm.isWindowVisible
+            )
 
             Text(
                 s.daemonRunning
@@ -778,7 +851,7 @@ struct BatteryHUDView: View {
 
             Spacer()
 
-            Text("Esc closes")
+            Text(vm.pinToMenuBar ? "Menu bar pinned" : "Esc quits (0 MB)")
                 .font(.footnote)
                 .foregroundStyle(.tertiary)
         }

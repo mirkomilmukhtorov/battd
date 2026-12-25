@@ -388,18 +388,37 @@ final class BatteryViewModel: ObservableObject {
     @Published private(set) var schedules: [ScheduleItem] = []
     @Published private(set) var topEnergyApps: [EnergyAppItem] = []
     @Published private(set) var errorMessage: String?
-    @Published private(set) var feedbackMessage: String?
+    @Published private(set) var toastMessage: String?
+    @Published private(set) var toastIsError: Bool = false
+    @Published private(set) var toastID: Int = 0
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var commandSuccessTick: Int = 0
-    @Published var isPinned: Bool = false
+    @Published var isPinnedOnTop: Bool = false
+    @Published var pinToMenuBar: Bool = UserDefaults.standard.bool(forKey: "battdPinToMenuBar")
+    @Published var isWindowVisible: Bool = true
     @Published var energyExpanded: Bool = false
     @Published var schedulesExpanded: Bool = false
 
+    var onStatusUpdated: ((BatteryStatus) -> Void)?
+
     private let client: BattClient
     private var pollTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
 
     init(socketPath: String) {
         self.client = BattClient(socketPath: socketPath)
+    }
+
+    func showToast(_ message: String, isError: Bool = false) {
+        toastTask?.cancel()
+        toastID += 1
+        toastIsError = isError
+        toastMessage = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard let self, !Task.isCancelled else { return }
+            self.toastMessage = nil
+        }
     }
 
     func startPolling() {
@@ -416,19 +435,24 @@ final class BatteryViewModel: ObservableObject {
                 case .success(let snapshot):
                     self.status = snapshot
                     self.errorMessage = nil
+                    self.onStatusUpdated?(snapshot)
                 case .failure(let err):
                     self.errorMessage = err.localizedDescription
                 }
 
-                if self.energyExpanded && tick % 2 == 0 {
-                    self.refreshEnergyApps()
-                }
-                if self.schedulesExpanded && tick % 5 == 0 {
-                    self.refreshSchedules()
+                if self.isWindowVisible {
+                    if self.energyExpanded && tick % 2 == 0 {
+                        self.refreshEnergyApps()
+                    }
+                    if self.schedulesExpanded && tick % 5 == 0 {
+                        self.refreshSchedules()
+                    }
                 }
 
                 tick += 1
-                try? await Task.sleep(for: .seconds(1))
+                // Live 1s watts while HUD window is visible; calm 10s interval when menu-bar-only.
+                let interval: Duration = self.isWindowVisible ? .seconds(1) : .seconds(10)
+                try? await Task.sleep(for: interval)
             }
         }
     }
@@ -449,13 +473,14 @@ final class BatteryViewModel: ObservableObject {
             case .success(let snapshot):
                 self.status = snapshot
                 self.errorMessage = nil
+                self.onStatusUpdated?(snapshot)
             case .failure(let err):
                 self.errorMessage = err.localizedDescription
             }
-            if self.energyExpanded {
+            if self.isWindowVisible && self.energyExpanded {
                 self.refreshEnergyApps()
             }
-            if self.schedulesExpanded {
+            if self.isWindowVisible && self.schedulesExpanded {
                 self.refreshSchedules()
             }
         }
@@ -493,14 +518,14 @@ final class BatteryViewModel: ObservableObject {
            let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bid })
         {
             if app.terminate() {
-                feedbackMessage = "Quit \(item.name)"
+                showToast("Quit \(item.name)")
                 commandSuccessTick += 1
                 Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(600))
                     self?.refreshEnergyApps()
                 }
             } else {
-                feedbackMessage = "\(item.name) declined quit"
+                showToast("\(item.name) declined quit", isError: true)
             }
         }
     }
@@ -508,7 +533,6 @@ final class BatteryViewModel: ObservableObject {
     func runCommand(_ command: String) {
         guard !isBusy else { return }
         isBusy = true
-        feedbackMessage = nil
         let client = self.client
         Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -527,13 +551,16 @@ final class BatteryViewModel: ObservableObject {
             case .success(let (msg, updated, scheds)):
                 if let updated {
                     self.status = updated
+                    self.onStatusUpdated?(updated)
                 }
                 self.schedules = scheds
                 self.errorMessage = nil
-                self.feedbackMessage = msg.isEmpty ? nil : msg
+                if !msg.isEmpty {
+                    self.showToast(msg, isError: false)
+                }
                 self.commandSuccessTick += 1
             case .failure(let err):
-                self.feedbackMessage = err.localizedDescription
+                self.showToast(err.localizedDescription, isError: true)
             }
         }
     }

@@ -20,6 +20,7 @@ swiftc \
   -framework Foundation \
   "$HUD_DIR/Sources/AppleCraftTheme.swift" \
   "$HUD_DIR/Sources/BattClient.swift" \
+  "$HUD_DIR/Sources/MenuBarController.swift" \
   "$HUD_DIR/Sources/BatteryHUDView.swift" \
   "$HUD_DIR/Sources/main.swift" \
   -o "$MACOS_DIR/Battery"
@@ -113,3 +114,10 @@ codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built: $APP_DIR"
 ls -lh "$MACOS_DIR/Battery"
+
+# Auto-sync /Applications/Battery.app without sudo whenever user-writable
+if [[ -w "/Applications" && ( ! -e "/Applications/Battery.app" || -w "/Applications/Battery.app" ) ]]; then
+  rm -rf "/Applications/Battery.app"
+  cp -R "$APP_DIR" "/Applications/Battery.app"
+  echo "Synced to /Applications/Battery.app (no sudo needed)."
+fi

@@ -35,7 +35,10 @@ install -m 0644 -o root -g wheel "$PLIST_SRC" "$PLIST_DST"
 if [[ -d "$ROOT_DIR/macos-hud/build/Battery.app" ]]; then
   rm -rf "/Applications/Battery.app"
   cp -R "$ROOT_DIR/macos-hud/build/Battery.app" "/Applications/Battery.app"
-  echo "Installed /Applications/Battery.app (open from Spotlight -> 'Battery'; quits to 0 MB when closed)."
+  # Keep Battery.app owned by the invoking user so future UI rebuilds never need sudo.
+  OWNER="${SUDO_USER:-$USER}"
+  chown -R "$OWNER:staff" "/Applications/Battery.app"
+  echo "Installed /Applications/Battery.app (owned by $OWNER — UI rebuilds need no sudo)."
 fi
 
 launchctl bootstrap system "$PLIST_DST"

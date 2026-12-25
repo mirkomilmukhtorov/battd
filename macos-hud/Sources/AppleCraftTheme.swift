@@ -1,15 +1,17 @@
 import AppKit
 import SwiftUI
 
-// MARK: - WWDC Critically Damped Motion Grammar (Apple Craft)
+// MARK: - WWDC Critically Damped Motion Grammar (Apple Craft + xmum-attendance)
 
 enum AppleMotion {
     /// Immediate pointer-down press response (critically damped).
-    static let press = Animation.spring(response: 0.22, dampingFraction: 1.0)
+    static let press = Animation.spring(response: 0.20, dampingFraction: 1.0)
     /// Calm spring release after press.
-    static let release = Animation.spring(response: 0.38, dampingFraction: 1.0)
-    /// Standard UI transitions (disclosures, mode changes, gauge updates).
-    static let standard = Animation.spring(response: 0.34, dampingFraction: 1.0)
+    static let release = Animation.spring(response: 0.34, dampingFraction: 1.0)
+    /// Standard UI transitions (disclosures, switches, presets, gauge updates).
+    static let standard = Animation.spring(response: 0.32, dampingFraction: 1.0)
+    /// Drawer / modal backdrop settle.
+    static let drawer = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.24)
     /// Reduce Motion fallback cross-fade.
     static let fade = Animation.easeOut(duration: 0.18)
 
@@ -105,6 +107,16 @@ enum BatteryPalette {
         dark: 0x1C1C1E
     )
 
+    static let modalSurface = adaptive(
+        light: 0xFFFFFF,
+        dark: 0x242529
+    )
+
+    static let switchOff = adaptive(
+        light: 0xC6C6CC,
+        dark: 0x3A3C46
+    )
+
     static let hairline = Color(nsColor: NSColor(name: nil) { appearance in
         let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         return isDark
@@ -118,6 +130,223 @@ enum BatteryPalette {
             ? NSColor(white: 1.0, alpha: 0.10)
             : NSColor(white: 0.0, alpha: 0.08)
     })
+}
+
+// MARK: - 1. Charging Sheen Sweep (xmum-attendance `updSheen`)
+
+struct ChargingSheenOverlay: View {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: CGFloat = -1.3
+
+    var body: some View {
+        GeometryReader { geo in
+            if active && !reduceMotion {
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.0),
+                        Color.white.opacity(0.38),
+                        Color.white.opacity(0.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: max(36, geo.size.width * 0.36))
+                .offset(x: phase * geo.size.width)
+                .onAppear {
+                    phase = -0.5
+                    withAnimation(
+                        .easeInOut(duration: 1.85).repeatForever(autoreverses: false)
+                    ) {
+                        phase = 1.35
+                    }
+                }
+                .onDisappear {
+                    phase = -0.5
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 2. Sonar Status Beacon Dot (xmum-attendance `statusBeacon`)
+
+struct StatusBeaconDot: View {
+    let color: Color
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if active && !reduceMotion {
+                Circle()
+                    .fill(color)
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(pulse ? 2.55 : 1.0)
+                    .opacity(pulse ? 0.0 : 0.55)
+                    .animation(
+                        .timingCurve(0.16, 1, 0.3, 1, duration: 2.4)
+                            .repeatForever(autoreverses: false),
+                        value: pulse
+                    )
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+        }
+        .frame(width: 14, height: 14)
+        .accessibilityHidden(true)
+        .onAppear {
+            if active && !reduceMotion {
+                pulse = true
+            }
+        }
+        .onChange(of: active) { _, nowActive in
+            pulse = nowActive && !reduceMotion
+        }
+    }
+}
+
+// MARK: - 3. Self-Drawing Checkmark & Error Shake (xmum-attendance `updCheckDraw` / `updErrorShake`)
+
+struct AnimatedCheckmarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + rect.width * 0.18, y: rect.minY + rect.height * 0.52))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.42, y: rect.minY + rect.height * 0.76))
+        path.addLine(to: CGPoint(x: rect.minX + rect.width * 0.84, y: rect.minY + rect.height * 0.26))
+        return path
+    }
+}
+
+struct ToastBannerView: View {
+    let message: String
+    let isError: Bool
+    let id: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var drawProgress: CGFloat = 0
+    @State private var shakePhase: CGFloat = 0
+
+    var body: some View {
+        let tint = isError ? BatteryPalette.heatOrange : BatteryPalette.chargeGreen
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(0.16))
+                    .frame(width: 20, height: 20)
+                if isError {
+                    Image(systemName: "exclamationmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(tint)
+                } else {
+                    AnimatedCheckmarkShape()
+                        .trim(from: 0, to: reduceMotion ? 1.0 : drawProgress)
+                        .stroke(
+                            tint,
+                            style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
+                        )
+                        .frame(width: 10, height: 10)
+                }
+            }
+            Text(message)
+                .font(.footnote.bold())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(BatteryPalette.modalSurface.opacity(0.96), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 1)
+        }
+        .shadow(color: Color.black.opacity(0.24), radius: 10, x: 0, y: 4)
+        .modifier(HorizontalShakeEffect(animatableData: shakePhase))
+        .onAppear { triggerAnimation() }
+        .onChange(of: id) { _, _ in triggerAnimation() }
+    }
+
+    private func triggerAnimation() {
+        if reduceMotion {
+            drawProgress = 1.0
+            return
+        }
+        if isError {
+            shakePhase = 0
+            withAnimation(.easeOut(duration: 0.32)) {
+                shakePhase = 1
+            }
+        } else {
+            drawProgress = 0
+            withAnimation(.easeOut(duration: 0.32).delay(0.04)) {
+                drawProgress = 1.0
+            }
+        }
+    }
+}
+
+struct HorizontalShakeEffect: GeometryEffect {
+    var animatableData: CGFloat
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let shift = sin(animatableData * .pi * 3.0) * (1.0 - animatableData) * 3.5
+        return ProjectionTransform(CGAffineTransform(translationX: shift, y: 0))
+    }
+}
+
+// MARK: - 4. Stretchy Tactile Switch (xmum-attendance `MinimalToggleSwitch`)
+
+struct CraftToggleSwitch: View {
+    let title: String
+    @Binding var isOn: Bool
+    var isEnabled: Bool = true
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPressing = false
+
+    var body: some View {
+        let toggleAnim = AppleMotion.resolve(AppleMotion.standard, reduceMotion: reduceMotion)
+        Button {
+            withAnimation(toggleAnim) {
+                isOn.toggle()
+            }
+        } label: {
+            HStack(spacing: AppleMetrics.spacingSM) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(isEnabled ? .primary : .secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(isOn ? BatteryPalette.chargeGreen : BatteryPalette.switchOff)
+                        .frame(width: 36, height: 20)
+
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: isPressing && !reduceMotion ? 18 : 14, height: 14)
+                        .shadow(color: Color.black.opacity(0.24), radius: 1.5, x: 0, y: 1)
+                        .padding(3)
+                }
+                .animation(toggleAnim, value: isOn)
+                .animation(reduceMotion ? nil : AppleMotion.press, value: isPressing)
+            }
+            .frame(minHeight: AppleMetrics.minTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1.0 : 0.48)
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .onLongPressGesture(minimumDuration: 0, maximumDistance: 24, pressing: { pressing in
+            isPressing = pressing
+        }, perform: {})
+    }
 }
 
 // MARK: - Tactile Button Styles (44pt Hit Targets, 0.96 Press Scale, Reduce Motion Safe)
